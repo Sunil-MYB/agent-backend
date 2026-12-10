@@ -5,16 +5,23 @@ Frames come from the Chrome DevTools screencast and are handed to `on_frame`
 """
 import asyncio
 import base64
+import logging
 import re
 from typing import Callable
 from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import async_playwright
 
+log = logging.getLogger("metamate.browser")
+
 # Guardrail: never click anything destructive or anything that ends the session.
 BLOCKED = re.compile(
     r"\b(log ?out|sign ?out|delete|remove|deactivate|terminate|reset password|purge|drop)\b", re.I
 )
+
+# "Username : Admin", "Login: demo", "Password : admin123", "Password for all users: secret_sauce"
+_DEMO_USER = re.compile(r"(?:user ?names?(?: are)?|login|e-?mail)\s*[:=]\s*\n?\s*([^\s|,;]{2,60})", re.I)
+_DEMO_PASS = re.compile(r"password(?: for all users)?\s*[:=]\s*\n?\s*([^\s|,;]{3,60})", re.I)
 
 _SNAPSHOT_JS = """
 () => {
@@ -119,13 +126,58 @@ class DemoBrowser:
         never to the LLM, the transcript or the logs."""
         await self.goto(url)
         self.origin = urlparse(self.page.url).netloc
-        if not password:
-            return True
+        if not await self._has_login_form():
+            log.info("no login form on %s: treating it as a public page", self.origin)
+            return True  # public page or already signed in
+        for attempt in range(2):
+            ok = await self._submit_login(username, password)
+            if ok:
+                return True
+            log.info("login attempt %d did not reach a signed-in page", attempt + 1)
+            await self.page.wait_for_timeout(1500)
+        return False
+
+    async def _has_login_form(self) -> bool:
+        """True as soon as a password field shows up. False once the page has fully loaded
+        (network idle + a short grace) without one. Handles slow demo servers (up to 25s)."""
         pwd = self.page.locator('input[type="password"]:visible').first
+
+        async def field():
+            await pwd.wait_for(state="visible", timeout=25000)
+            return True
+
+        async def loaded():
+            try:
+                await self.page.wait_for_load_state("networkidle", timeout=25000)
+            except Exception:
+                pass
+            await self.page.wait_for_timeout(2500)  # single-page apps render the form after load
+            return await pwd.count() > 0
+
+        tasks = [asyncio.create_task(field()), asyncio.create_task(loaded())]
         try:
-            await pwd.wait_for(state="visible", timeout=10000)
-        except Exception:
-            return True  # no login form: public page or already signed in
+            for t in asyncio.as_completed(tasks):
+                try:
+                    return await t
+                except Exception:
+                    continue
+            return False
+        finally:
+            for t in tasks:
+                t.cancel()
+
+    async def _submit_login(self, username: str | None, password: str | None) -> bool:
+        pwd = self.page.locator('input[type="password"]:visible').first
+        if not await pwd.count():
+            return True
+        if not password:
+            # Public demo sites often print their demo login on the sign-in page
+            # (e.g. "Username : Admin  Password : admin123"). Use it if it is there.
+            username, password = await self.demo_login_on_page()
+            if not password:
+                log.info("login form found but no credentials given or shown on the page")
+                return False
+            log.info("using the demo login shown on the sign-in page")
         user = self.page.locator(
             "input:visible:not([type=password]):not([type=hidden]):not([type=checkbox])"
             ":not([type=radio]):not([type=submit]):not([type=button])"
@@ -137,10 +189,23 @@ class DemoBrowser:
         await pwd.click()
         await pwd.fill(password)
         await pwd.press("Enter")
-        await self.page.wait_for_timeout(1500)
+        try:  # wait until the password field is gone (signed in), up to 20s on slow servers
+            await self.page.locator('input[type="password"]:visible').first.wait_for(state="detached", timeout=20000)
+        except Exception:
+            pass
         await self.settle(800)
         self.origin = urlparse(self.page.url).netloc
         return await self.page.locator('input[type="password"]:visible').count() == 0
+
+    async def demo_login_on_page(self) -> tuple[str | None, str | None]:
+        """Find demo credentials printed on a public demo's login page."""
+        try:
+            text = await self.page.evaluate("() => document.body.innerText || ''")
+        except Exception:
+            return None, None
+        u = _DEMO_USER.search(text)
+        p = _DEMO_PASS.search(text)
+        return (u.group(1) if u else None), (p.group(1) if p else None)
 
     async def snapshot(self) -> str:
         """Compact, LLM-friendly view of the current screen (element ids + visible text)."""

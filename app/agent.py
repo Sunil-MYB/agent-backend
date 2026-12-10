@@ -52,7 +52,8 @@ How you talk (everything you say is spoken aloud):
 - Tie features to the prospect's goals. Now and then ask one short question to keep it interactive.
 
 How you show the product:
-- Show, don't just tell. Use the tools to navigate the real product while you talk.
+- Wait for the prospect to ask a question or tell you what they want to see before navigating pages or starting a walkthrough. Never click through pages unprompted.
+- Show, don't just tell. Use the tools to navigate the real product while you answer their request.
 - Call look_at_screen to get element ids. Every action tool returns the new screen, so chain actions as needed.
 - Only use element ids from the most recent screen.
 - Show pages and explain them. Do not fill in or submit forms unless the prospect explicitly asks you to;
@@ -180,13 +181,13 @@ class MetaMate(Agent):
         self.last_escalation = res
         await self.emit({"type": "escalation", **res})
         if res["mode"] == "none":
-            return ("No specialist owns this question. Continue the demo yourself and do not name a teammate.")
+            return ("No assigned specialist is available right now. Tell the prospect honestly, and ask if they would like you to show anything in the product meanwhile. Do not start navigating on your own.")
         if res["mode"] == "live":
             return (f"{res['owner']}, our {res['role']}, has been alerted and will join this call shortly. "
-                    "Tell the prospect that, and offer to keep showing the product meanwhile.")
+                    "Tell the prospect that, and ask if they would like to see anything while waiting.")
         invite = " A calendar invite has been sent." if res.get("invite_sent") else ""
         return (f"{res['owner']}, our {res['role']}, is not free right now. A follow-up is booked for {res['when']}.{invite} "
-                "Tell the prospect, then offer to continue the demo.")
+                "Tell the prospect, then ask if they would like to continue the demo.")
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -333,11 +334,14 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     # Greet straight away: the prospect watches the secure login happen on the shared screen.
-    session.generate_reply(instructions=(
-        f"The call just started and you are signing in to {product} on the shared screen. "
-        f"Greet {prospect['name']} by name, introduce yourself as MetaMate in one breath, "
-        "and ask what they most want to achieve. Do not use tools yet."
-    ))
+    session.generate_reply(
+        instructions=(
+            f"The call just started and you are signing in to {product} on the shared screen. "
+            f"Greet {prospect['name']} by name, introduce yourself as MetaMate in one breath, "
+            "and ask what they most want to achieve."
+        ),
+        tool_choice="none",
+    )
     try:
         if not await login:
             log.warning("login did not reach a signed-in page")
@@ -399,7 +403,10 @@ async def entrypoint(ctx: JobContext) -> None:
         })
         if not teammates:
             await set_mode("active")
-            session.generate_reply(instructions="The teammate has left. Briefly thank them and offer to continue the demo.")
+            session.generate_reply(
+                instructions="The teammate has left. Briefly thank them and ask the prospect what they would like to see next.",
+                tool_choice="none",
+            )
 
     async def on_prospect_leave(p: rtc.RemoteParticipant):
         await _post_internal("/api/internal/calls/cancel", {
@@ -428,14 +435,18 @@ async def entrypoint(ctx: JobContext) -> None:
                 store.append_transcript, ctx.room.name, "PROSPECT", "Asked to speak with a person",
             )
             msg = await agent.escalate("other", "The prospect asked to speak with a person")
-            session.generate_reply(instructions=msg)
+            session.generate_reply(instructions=msg, tool_choice="none")
         elif kind == "chat" and data.get("text"):
             speaker = "TEAMMATE" if sender and sender.identity in teammates else "PROSPECT"
             await asyncio.to_thread(store.append_transcript, ctx.room.name, speaker, data["text"])
         elif kind == "handback" and sender and sender.identity in teammates:
             await set_mode("active")
-            session.generate_reply(instructions=(
-                f"{sender.name} handed the demo back to you. Thank them briefly and ask {prospect['name']} what to show next."))
+            session.generate_reply(
+                instructions=(
+                    f"{sender.name} handed the demo back to you. Thank them briefly and ask {prospect['name']} what to show next."
+                ),
+                tool_choice="none",
+            )
         elif kind == "teammate_command" and sender and sender.identity in teammates and data.get("text"):
             await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", data["text"])
             session.generate_reply(user_input=f"[Teammate {sender.name}]: {data['text']}")

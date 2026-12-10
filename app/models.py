@@ -1,0 +1,188 @@
+"""PostgreSQL tables for MetaMate accounts, products, calls, handoffs, and analytics.
+
+Prospects are not users. They join a demo_session with a LiveKit token.
+"""
+import enum
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class UserRole(str, enum.Enum):
+    ADMIN = "ADMIN"
+    TEAMMATE = "TEAMMATE"
+    SUPPORT_PERSON = "SUPPORT_PERSON"
+
+
+class RecordStatus(str, enum.Enum):
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class Availability(str, enum.Enum):
+    AVAILABLE = "AVAILABLE"
+    BUSY = "BUSY"
+    AWAY = "AWAY"
+    OFFLINE = "OFFLINE"
+
+
+class CrawlStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    CRAWLING = "CRAWLING"
+    READY = "READY"
+    FAILED = "FAILED"
+
+
+class SessionMode(str, enum.Enum):
+    AI_ONLY = "AI_ONLY"
+    AI_WITH_HUMAN = "AI_WITH_HUMAN"
+
+
+class SessionStatus(str, enum.Enum):
+    WAITING = "WAITING"
+    ACTIVE = "ACTIVE"
+    ESCALATED = "ESCALATED"
+    COMPLETED = "COMPLETED"
+
+
+class EscalationStatus(str, enum.Enum):
+    PINGED = "PINGED"
+    ACCEPTED = "ACCEPTED"
+    DECLINED = "DECLINED"
+    TIMEOUT = "TIMEOUT"
+
+
+def _uuid() -> uuid.UUID:
+    return uuid.uuid4()
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    full_name: Mapped[str] = mapped_column(String(255))
+    role: Mapped[UserRole] = mapped_column(Enum(UserRole, name="user_role"), index=True)
+    specialty: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    department: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    designation: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    contact_number: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    account_status: Mapped[str] = mapped_column(String(16), default=RecordStatus.ACTIVE.value, server_default=RecordStatus.ACTIVE.value)
+    availability_status: Mapped[Availability] = mapped_column(
+        Enum(Availability, name="availability_status"), default=Availability.OFFLINE, index=True
+    )
+    socket_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class Product(Base):
+    __tablename__ = "products"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    name: Mapped[str] = mapped_column(String(255))
+    slug: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    target_url: Mapped[str] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default=RecordStatus.ACTIVE.value, server_default=RecordStatus.ACTIVE.value, index=True)
+    demo_credentials: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    crawl_status: Mapped[CrawlStatus] = mapped_column(
+        Enum(CrawlStatus, name="crawl_status"), default=CrawlStatus.PENDING
+    )
+    product_map: Mapped[dict] = mapped_column(JSONB, default=dict)
+    escalation_rules: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ProductSupportAssignment(Base):
+    """One support person assigned to one product URL. Removing an assignment does not delete the person."""
+
+    __tablename__ = "product_support_assignments"
+    __table_args__ = (
+        UniqueConstraint("product_id", "support_person_id", name="uq_product_support_person"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    product_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), index=True)
+    support_person_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
+    assigned_by: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    status: Mapped[str] = mapped_column(String(16), default=RecordStatus.ACTIVE.value, server_default=RecordStatus.ACTIVE.value)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AdminAuditLog(Base):
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    actor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
+    action: Mapped[str] = mapped_column(String(64))
+    entity_type: Mapped[str] = mapped_column(String(64))
+    entity_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class DemoSession(Base):
+    __tablename__ = "demo_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    product_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), index=True)
+    room_name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    prospect_name: Mapped[str] = mapped_column(String(255))
+    prospect_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    guest_token: Mapped[str] = mapped_column(String(255))
+    mode: Mapped[SessionMode] = mapped_column(Enum(SessionMode, name="session_mode"), default=SessionMode.AI_ONLY)
+    status: Mapped[SessionStatus] = mapped_column(
+        Enum(SessionStatus, name="session_status"), default=SessionStatus.WAITING, index=True
+    )
+    assigned_teammate_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    transcript: Mapped[list] = mapped_column(JSONB, default=list)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Escalation(Base):
+    __tablename__ = "escalations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("demo_sessions.id"), index=True)
+    teammate_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    trigger_reason: Mapped[str] = mapped_column(Text)
+    prospect_question: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[EscalationStatus] = mapped_column(
+        Enum(EscalationStatus, name="escalation_status"), default=EscalationStatus.PINGED, index=True
+    )
+    pinged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SessionAnalytics(Base):
+    __tablename__ = "session_analytics"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("demo_sessions.id"), unique=True
+    )
+    lead_score: Mapped[int] = mapped_column(Integer)
+    summary: Mapped[str] = mapped_column(Text)
+    questions_asked: Mapped[list] = mapped_column(JSONB, default=list)
+    friction_points: Mapped[list] = mapped_column(JSONB, default=list)
+    action_items: Mapped[list] = mapped_column(JSONB, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

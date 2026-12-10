@@ -25,23 +25,41 @@ class Member:
     timezone: str = "Asia/Kolkata"
     working_hours: tuple[int, int] = (9, 18)
     calendar_id: str = ""
+    user_id: str = ""
+    ignore_hours: bool = False
 
     @property
     def calendar(self) -> str:
         return self.calendar_id or self.email
 
 
+def _file_team() -> list[Member]:
+    rows = json.loads(TEAM_FILE.read_text(encoding="utf-8"))
+    return [Member(**{k: v for k, v in row.items() if k in Member.__dataclass_fields__}) for row in rows]
+
+
 def load_team() -> list[Member]:
-    return [Member(**m) for m in json.loads(TEAM_FILE.read_text(encoding="utf-8"))]
+    """Prefer AVAILABLE teammates in Postgres. Fall back to team.json only if the database is off."""
+    try:
+        from .store import team_members
+        members = team_members()
+    except Exception:
+        log.exception("database team lookup failed")
+        members = None
+    if members is None:
+        return _file_team()
+    return [Member(**row) for row in members]
 
 
-def pick_owner(topic: str, reason: str = "") -> Member:
+def pick_owner(topic: str, reason: str = "") -> Member | None:
     team = load_team()
+    if not team:
+        return None
     text = f"{topic} {reason}".lower()
     scored = sorted(team, key=lambda m: -sum(t in text for t in m.topics))
     best = scored[0]
-    if not any(t in text for t in best.topics):  # nothing matched: sales owns the relationship
-        best = next((m for m in team if "other" in m.topics), best)
+    if not any(t in text for t in best.topics):
+        return None
     return best
 
 
@@ -65,10 +83,11 @@ async def _free_now_and_next_slot(m: Member) -> tuple[bool, datetime | None]:
             blocks = await gcal.busy_blocks(m.calendar, now, horizon)
         except Exception as e:  # calendar trouble must never break the call
             log.warning("calendar check failed for %s: %s", m.name, e)
-    if os.getenv("TEAM_ALWAYS_AVAILABLE", "").lower() == "true":
-        free_now = not _overlaps(now, now + timedelta(minutes=30), blocks)
+    window = (now, now + timedelta(minutes=30))
+    if m.ignore_hours or os.getenv("TEAM_ALWAYS_AVAILABLE", "").lower() == "true":
+        free_now = not _overlaps(window[0], window[1], blocks)
     else:
-        free_now = _in_hours(m, now, now + timedelta(minutes=30)) and not _overlaps(now, now + timedelta(minutes=30), blocks)
+        free_now = _in_hours(m, window[0], window[1]) and not _overlaps(window[0], window[1], blocks)
     # next free 30-min slot on a half-hour boundary
     slot = (now + timedelta(minutes=60)).replace(second=0, microsecond=0)
     slot = slot.replace(minute=0 if slot.minute < 30 else 30)
@@ -80,8 +99,35 @@ async def _free_now_and_next_slot(m: Member) -> tuple[bool, datetime | None]:
     return free_now, None
 
 
+def _record(room: str, owner: Member, reason: str) -> str | None:
+    try:
+        from .store import record_escalation
+        return record_escalation(room, owner.user_id, reason, reason)
+    except Exception:
+        log.exception("could not store escalation")
+        return None
+
+
 async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -> dict:
-    owner = pick_owner(topic, reason)
+    from .support_portal import handoff_owner
+
+    kind, person = handoff_owner(room)
+    if kind == "none":
+        return {"mode": "none", "owner": "", "role": "", "topic": topic, "reason": reason}
+    if kind == "owner" and person is not None:
+        owner = Member(
+            id=str(person.id),
+            name=person.full_name,
+            role=person.department or "Support",
+            email=person.email,
+            topics=[],
+            user_id=str(person.id),
+            ignore_hours=True,
+        )
+    else:
+        owner = pick_owner(topic, reason)
+    if owner is None:
+        return {"mode": "none", "owner": "", "role": "", "topic": topic, "reason": reason}
     free_now, next_slot = await _free_now_and_next_slot(owner)
     who = prospect.get("name") or "A prospect"
     company = f" ({prospect['company']})" if prospect.get("company") else ""
@@ -94,7 +140,9 @@ async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -
             f"> {reason}\nAssigned owner: *{owner.name}* ({owner.role}). Please join now.",
             link,
         )
-        return {"mode": "live", "owner": owner.name, "role": owner.role, "topic": topic, "reason": reason}
+        escalation_id = _record(room, owner, reason)
+        return {"mode": "live", "owner": owner.name, "role": owner.role, "topic": topic, "reason": reason,
+                "escalation_id": escalation_id}
 
     event_link = ""
     when_text = "a time that suits you"

@@ -1,6 +1,7 @@
 # secrets: never commit
 .env
 google_credentials.json
+google_credentials*.json*
 google_token.json
 
 # python
@@ -10,3 +11,9 @@ __pycache__/
 
 # logs
 *.log
+
+# local Postgres cluster created for this prototype
+.pgdata/
+.pg-secret
+.pgdata.log
+.pgpass-init

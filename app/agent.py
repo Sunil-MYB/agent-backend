@@ -30,8 +30,9 @@ def instructions(prospect: dict) -> str:
     name = prospect.get("name") or "the prospect"
     company = f" from {prospect['company']}" if prospect.get("company") else ""
     interest = f" They said they want to see: {prospect['interest']}." if prospect.get("interest") else ""
+    product = prospect.get("product") or PRODUCT
     return f"""You are MetaMate, an AI product demo agent on a live video call with {name}{company}.{interest}
-You share your screen and control a REAL, logged-in browser session of {PRODUCT}. You are a friendly, expert sales engineer.
+You share your screen and control a REAL, logged-in browser session of {product}. You are a friendly, expert sales engineer.
 
 How you talk (everything you say is spoken aloud):
 - 1 to 3 short sentences, warm and natural. No markdown, lists, emojis or URLs.
@@ -150,12 +151,12 @@ class MetaMate(Agent):
 
     @function_tool()
     async def bring_in_human(self, context: RunContext, topic: str, reason: str) -> str:
-        """Bring the right person from our team (sales, BA, account manager, product or operations) into this call,
-        or book them if nobody is free. Use for questions that need human judgement.
+        """Bring one matching specialist into this call, or book them if they are not free.
+        Call this only when the prospect's question matches one specialist below. Do not call it for a general demo question.
 
         Args:
-            topic: one of pricing, contract, integration, technical, security, implementation, roadmap, product, account, other
-            reason: one line describing what the prospect needs
+            topic: pricing, discount, quotation, quote, or contract for sales; renewal, upgrade, or billing for an existing customer; workflow, gap analysis, or business process for a BA; integration, api, sso, erp, hrms, or architecture for pre-sales; roadmap, feature request, or missing feature for product; bug, login problem, or error message for technical support
+            reason: one line describing what the prospect needs, using the same words as the topic
         """
         return await self.escalate(topic, reason)
 
@@ -167,6 +168,8 @@ class MetaMate(Agent):
             return f"Could not reach the team right now ({e}). Apologise and promise a follow-up by email."
         self.last_escalation = res
         await self.emit({"type": "escalation", **res})
+        if res["mode"] == "none":
+            return ("No specialist owns this question. Continue the demo yourself and do not name a teammate.")
         if res["mode"] == "live":
             return (f"{res['owner']}, our {res['role']}, has been alerted and will join this call shortly. "
                     "Tell the prospect that, and offer to keep showing the product meanwhile.")
@@ -210,6 +213,14 @@ def meta(p: rtc.Participant) -> dict:
 async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     log.info("joined room %s", ctx.room.name)
+    from . import store
+    login_target = None
+    product_name = PRODUCT
+    try:
+        await asyncio.to_thread(store.mark_session_active, ctx.room.name)
+        login_target = await asyncio.to_thread(store.product_login_for_room, ctx.room.name)
+    except Exception:
+        log.exception("could not load the demo session from the database")
 
     # 1. Screen first, so the prospect sees the product as soon as possible.
     screen = ScreenPublisher()
@@ -220,15 +231,24 @@ async def entrypoint(ctx: JobContext) -> None:
     async def cleanup():
         screen.stop()
         await browser.close()
+        try:
+            await asyncio.to_thread(store.complete_session, ctx.room.name)
+        except Exception:
+            log.exception("could not write session analytics")
     ctx.add_shutdown_callback(cleanup)
 
-    login = asyncio.create_task(
-        browser.login(os.getenv("DEMO_URL", ""), os.getenv("DEMO_USERNAME"), os.getenv("DEMO_PASSWORD"))
-    )
+    if login_target:
+        url, username, password, product_name = login_target
+    else:
+        url = os.getenv("DEMO_URL", "")
+        username, password = os.getenv("DEMO_USERNAME"), os.getenv("DEMO_PASSWORD")
+        product_name = PRODUCT
+    login = asyncio.create_task(browser.login(url, username, password))
 
     prospect_p = await ctx.wait_for_participant()
     prospect = meta(prospect_p)
     prospect.setdefault("name", prospect_p.name)
+    prospect["product"] = product_name
 
     session = AgentSession(
         stt=deepgram.STT(model="nova-3"),
@@ -248,7 +268,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # Greet straight away: the prospect watches the secure login happen on the shared screen.
     session.generate_reply(instructions=(
-        f"The call just started and you are signing in to {PRODUCT} on the shared screen. "
+        f"The call just started and you are signing in to {product_name} on the shared screen. "
         f"Greet {prospect['name']} by name, introduce yourself as MetaMate in one breath, "
         "and ask what they most want to achieve. Do not use tools yet."
     ))
@@ -273,6 +293,8 @@ async def entrypoint(ctx: JobContext) -> None:
         if agent.last_escalation:
             brief = f" {p.name}, {prospect['name']} was asking: {agent.last_escalation['reason']}."
         session.say(f"{p.name} from our team has joined us.{brief} Over to you, {p.name}.")
+        await asyncio.to_thread(store.mark_teammate_joined, ctx.room.name, p.name or "")
+        await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", f"{p.name} joined the call")
 
     async def on_teammate_leave(p: rtc.RemoteParticipant):
         teammates.pop(p.identity, None)
@@ -290,13 +312,20 @@ async def entrypoint(ctx: JobContext) -> None:
         sender = packet.participant
         kind = data.get("type")
         if kind == "request_human" and sender and sender.identity == prospect_p.identity:
+            await asyncio.to_thread(
+                store.append_transcript, ctx.room.name, "PROSPECT", "Asked to speak with a person",
+            )
             msg = await agent.escalate("other", "The prospect asked to speak with a person")
             session.generate_reply(instructions=msg)
+        elif kind == "chat" and data.get("text"):
+            speaker = "TEAMMATE" if sender and sender.identity in teammates else "PROSPECT"
+            await asyncio.to_thread(store.append_transcript, ctx.room.name, speaker, data["text"])
         elif kind == "handback" and sender and sender.identity in teammates:
             await set_mode("active")
             session.generate_reply(instructions=(
                 f"{sender.name} handed the demo back to you. Thank them briefly and ask {prospect['name']} what to show next."))
         elif kind == "teammate_command" and sender and sender.identity in teammates and data.get("text"):
+            await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", data["text"])
             session.generate_reply(user_input=f"[Teammate {sender.name}]: {data['text']}")
 
     ctx.room.on("participant_connected",

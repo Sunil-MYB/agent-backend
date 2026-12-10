@@ -61,11 +61,30 @@ python -m app.agent dev
 ```
 Wait for `registered worker` and `process initialized` in the agent terminal, then start the frontend.
 
+The API applies `migrations/001_admin_portal.sql` on startup. That adds support-person fields, product URL status, the `product_support_assignments` table, and `admin_audit_logs`. Existing rows are kept. Run the admin checks with:
+
+```
+.\.venv\Scripts\python.exe tests\test_admin_portal.py
+.\.venv\Scripts\python.exe tests\test_support_workspace.py
+```
+
+### Admin portal
+Administrators sign in at http://localhost:3000/admin/login. The account comes from `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env`. There is no public admin registration.
+
+From the portal an admin can onboard product URLs, onboard support persons (Sales, Account Manager, Business Analyst, Pre-sales, Product, or Technical Support), and assign several support persons to one URL. Support persons are `SUPPORT_PERSON` users. Their passwords are hashed. Removing an assignment, or deactivating a URL or a person, does not delete the account or the other assignments.
+
+The demo handoff teammates stay on the existing `TEAMMATE` role. Prospects are still not user rows.
+
+### Support workspace
+Support persons sign in at http://localhost:3000/support/login. The workspace shows assigned products, availability (Available, Busy, Away, Offline), live handoff requests, and the saved transcript for meetings they joined. `HANDOFF_TIMEOUT_SECONDS` (default 60) is how long a request stays open before the next assigned person can be invited. The page refreshes while it is open. There is no Web Push when the browser is closed.
+
+When a product has active support assignments, a live handoff goes to an Available support person on that product who is not already in a session. If assignments exist and nobody is free, the agent continues the demo instead of calling a specialist. Products with no support assignments still use the six database specialists.
+
 Set `TEAM_ALWAYS_AVAILABLE=true` in `.env` to test the "join live" path outside working hours.
 
 ## How the human handoff works
 1. Prospect asks something that needs judgement (or clicks "Talk to a person").
-2. MetaMate calls `bring_in_human(topic, reason)` → owner picked by topic from `team.json`.
+2. MetaMate calls `bring_in_human(topic, reason)`. A product with support assignments uses an available assigned support person. Otherwise the owner is picked by topic from the six specialists stored in PostgreSQL (`team.json` is only a fallback when the database is off).
 3. Free/busy check for the next 30 minutes:
    - free → Slack alert with a Join button → teammate joins the same call → MetaMate briefs them and goes on standby.
    - busy → Calendar event at the owner's next free slot, invites to owner + prospect, Slack alert.

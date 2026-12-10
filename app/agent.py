@@ -3,6 +3,7 @@
 Run (from backend/):  python -m app.agent dev
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -15,27 +16,37 @@ from livekit.agents import (
 )
 from livekit.plugins import deepgram, google, openai, silero
 
+from urllib.parse import urlparse
+
+import httpx
+
 from .browser import DemoBrowser
 from .escalation import request_human
+from .explore import explore, product_map
+from .naming import agent_name
 from .screen import ScreenPublisher
 
 load_dotenv()
 log = logging.getLogger("metamate.agent")
 TOPIC = "metamate"
 
-PRODUCT = os.getenv("DEMO_PRODUCT_NAME", "the product")
 
-
-def instructions(prospect: dict) -> str:
+def instructions(prospect: dict, product: str, product_map: str = "") -> str:
     name = prospect.get("name") or "the prospect"
     company = f" from {prospect['company']}" if prospect.get("company") else ""
     interest = f" They said they want to see: {prospect['interest']}." if prospect.get("interest") else ""
-    product = prospect.get("product") or PRODUCT
+    knowledge = (
+        "\n\nPRODUCT KNOWLEDGE (you learned this by exploring the product yourself at the start of the call; "
+        "use the paths with open_page to jump straight to a section):\n" + product_map
+        if product_map else
+        "\n\nYou are still exploring this product in the background. Use look_at_screen to see what is there."
+    )
     return f"""You are MetaMate, an AI product demo agent on a live video call with {name}{company}.{interest}
-You share your screen and control a REAL, logged-in browser session of {product}. You are a friendly, expert sales engineer.
+You share your screen and control a REAL, logged-in browser session of {product}. You are a friendly, expert sales engineer.{knowledge}
 
 How you talk (everything you say is spoken aloud):
-- 1 to 3 short sentences, warm and natural. No markdown, lists, emojis or URLs.
+- 1 to 3 short sentences (max about 45 words), warm and natural, even when you know a lot about the product:
+  pick the one or two points that matter to the prospect. No markdown (no ** or #), lists, emojis or URLs.
 - Never write stage directions or notes in brackets like [clicking ...]; use the tools instead.
 - Narrate what you are doing ("Let me open the leave section for you").
 - Tie features to the prospect's goals. Now and then ask one short question to keep it interactive.
@@ -59,8 +70,8 @@ Sometimes you get messages starting with [Teammate ...]: those are instructions 
 
 
 class MetaMate(Agent):
-    def __init__(self, browser: DemoBrowser, room: rtc.Room, prospect: dict):
-        super().__init__(instructions=instructions(prospect))
+    def __init__(self, browser: DemoBrowser, room: rtc.Room, prospect: dict, product: str):
+        super().__init__(instructions=instructions(prospect, product))
         self.browser = browser
         self.room = room
         self.prospect = prospect
@@ -203,6 +214,29 @@ def build_llm():
     return llm.FallbackAdapter(models, attempt_timeout=10.0) if len(models) > 1 else models[0]
 
 
+async def pick_target(room: str, prospect: dict) -> tuple[str, str | None, str | None, str]:
+    """Return (url, username, password, product name). Passwords come from the server only, never the LLM."""
+    default_url = os.getenv("DEMO_URL", "")
+    url = (prospect.get("product_url") or "").strip() or default_url
+    host = urlparse(url).hostname or ""
+    if host == urlparse(default_url).hostname:
+        return url, os.getenv("DEMO_USERNAME"), os.getenv("DEMO_PASSWORD"), os.getenv("DEMO_PRODUCT_NAME", host)
+
+    user = pwd = None
+    backend = os.getenv("BACKEND_INTERNAL_URL", "http://localhost:8000").rstrip("/")
+    key = hashlib.sha256(("metamate-internal:" + os.getenv("LIVEKIT_API_SECRET", "")).encode()).hexdigest()
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(f"{backend}/api/internal/creds/{room}", headers={"x-internal-key": key})
+            if r.status_code == 200:
+                c = r.json()
+                user, pwd = c.get("username") or None, c.get("password") or None
+    except Exception as e:
+        log.warning("could not fetch product login for %s: %s", room, e)
+    name = host.removeprefix("www.").split(".")[0].replace("-", " ").title() or "the product"
+    return url, user, pwd, name
+
+
 def meta(p: rtc.Participant) -> dict:
     try:
         return json.loads(p.metadata or "{}")
@@ -215,7 +249,6 @@ async def entrypoint(ctx: JobContext) -> None:
     log.info("joined room %s", ctx.room.name)
     from . import store
     login_target = None
-    product_name = PRODUCT
     try:
         await asyncio.to_thread(store.mark_session_active, ctx.room.name)
         login_target = await asyncio.to_thread(store.product_login_for_room, ctx.room.name)
@@ -237,18 +270,20 @@ async def entrypoint(ctx: JobContext) -> None:
             log.exception("could not write session analytics")
     ctx.add_shutdown_callback(cleanup)
 
-    if login_target:
-        url, username, password, product_name = login_target
-    else:
-        url = os.getenv("DEMO_URL", "")
-        username, password = os.getenv("DEMO_USERNAME"), os.getenv("DEMO_PASSWORD")
-        product_name = PRODUCT
-    login = asyncio.create_task(browser.login(url, username, password))
-
     prospect_p = await ctx.wait_for_participant()
     prospect = meta(prospect_p)
     prospect.setdefault("name", prospect_p.name)
-    prospect["product"] = product_name
+
+    # Which product to demo: custom URL if provided, else DB product for this room, else default DEMO_URL.
+    if (prospect.get("product_url") or "").strip():
+        url, user, pwd, product = await pick_target(ctx.room.name, prospect)
+    elif login_target:
+        url, user, pwd, product = login_target
+    else:
+        url, user, pwd, product = await pick_target(ctx.room.name, prospect)
+    prospect["product"] = product
+    login = asyncio.create_task(browser.login(url, user, pwd))
+    pwd = None  # do not keep the password around
 
     session = AgentSession(
         stt=deepgram.STT(model="nova-3"),
@@ -258,7 +293,7 @@ async def entrypoint(ctx: JobContext) -> None:
         min_endpointing_delay=0.4,
         max_tool_steps=4,
     )
-    agent = MetaMate(browser, ctx.room, prospect)
+    agent = MetaMate(browser, ctx.room, prospect, product)
     agent.ready = login
     await session.start(
         agent=agent,
@@ -268,15 +303,34 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # Greet straight away: the prospect watches the secure login happen on the shared screen.
     session.generate_reply(instructions=(
-        f"The call just started and you are signing in to {product_name} on the shared screen. "
+        f"The call just started and you are signing in to {product} on the shared screen. "
         f"Greet {prospect['name']} by name, introduce yourself as MetaMate in one breath, "
         "and ask what they most want to achieve. Do not use tools yet."
     ))
     try:
         if not await login:
             log.warning("login did not reach a signed-in page")
+            await agent.emit({"type": "notice", "text": (
+                f"Could not sign in to {product}. Start a new demo and tick 'This product needs a login' "
+                "to give a demo username and password.")})
     except Exception:
         log.exception("login failed")
+
+    # Zero-setup: learn the product in a hidden tab while the conversation goes on.
+    async def learn():
+        try:
+            await agent.emit({"type": "notice", "text": f"Exploring {product} to learn its sections…"})
+            pages = await explore(browser.context, browser.page.url, browser.origin)
+            name, pmap = await product_map(pages, url)
+            await agent.update_instructions(instructions(prospect, name, pmap))
+            log.info("product map ready for %s (%d pages)\n%s", name, len(pages), pmap)
+            await agent.emit({"type": "notice", "text": f"MetaMate learned {max(len(pages) - 1, 0)} sections of {name}"})
+        except Exception:
+            log.exception("exploring the product failed")
+    learning = asyncio.create_task(learn())
+    async def stop_learning():
+        learning.cancel()
+    ctx.add_shutdown_callback(stop_learning)
 
     # --- human in the loop -------------------------------------------------------------
     teammates: dict[str, str] = {}
@@ -339,6 +393,7 @@ if __name__ == "__main__":
     cli.run_app(WorkerOptions(
         entrypoint_fnc=entrypoint,
         prewarm_fnc=prewarm,
+        agent_name=agent_name(),  # explicit dispatch: only rooms from this machine's backend
         # Separate process per call: Playwright needs its own event loop on Windows.
         job_executor_type=JobExecutorType.PROCESS,
         # Windows + OneDrive folder: a new process takes >10s to import, so allow 60s

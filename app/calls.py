@@ -1,0 +1,356 @@
+"""Real-time Socket.IO incoming-call server, backend timeout manager, and LiveKit token issuer."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+
+import socketio
+from livekit import api
+
+from . import auth, push, store, support_portal
+from .models import RecordStatus, UserRole
+from .naming import agent_name
+
+log = logging.getLogger("metamate.calls")
+
+sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
+socket_app = socketio.ASGIApp(sio, socketio_path="")
+
+_timeout_tasks: dict[str, asyncio.Task] = {}
+_sweeper_task: asyncio.Task | None = None
+_heartbeats: dict[str, float] = {}
+
+
+def user_room(user_id: str) -> str:
+    return f"user:{user_id}"
+
+
+def issue_livekit_token(
+    room: str,
+    identity: str,
+    name: str,
+    metadata: dict,
+    *,
+    ttl_minutes: int | None = None,
+) -> str:
+    key, secret = os.getenv("LIVEKIT_API_KEY"), os.getenv("LIVEKIT_API_SECRET")
+    if not key or not secret:
+        raise RuntimeError("LIVEKIT_API_KEY / LIVEKIT_API_SECRET missing in backend/.env")
+    token = (
+        api.AccessToken(key, secret)
+        .with_identity(identity)
+        .with_name(name)
+        .with_metadata(json.dumps(metadata))
+        .with_grants(api.VideoGrants(
+            room_join=True,
+            room=room,
+            can_publish=True,
+            can_subscribe=True,
+            can_publish_data=True,
+        ))
+        .with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=agent_name())]))
+    )
+    if ttl_minutes is not None:
+        token = token.with_ttl(timedelta(minutes=ttl_minutes))
+    return token.to_jwt()
+
+
+def _extract_token(environ: dict, auth_data: object) -> str:
+    if isinstance(auth_data, dict) and auth_data.get("token"):
+        return str(auth_data["token"]).strip()
+    header = str(environ.get("HTTP_AUTHORIZATION") or "")
+    if header.lower().startswith("bearer "):
+        return header.split(" ", 1)[1].strip()
+    query = str(environ.get("QUERY_STRING") or "")
+    for part in query.split("&"):
+        if part.startswith("token="):
+            return part.split("=", 1)[1].strip()
+    return ""
+
+
+@sio.event
+async def connect(sid: str, environ: dict, auth_data: object = None):
+    token = _extract_token(environ, auth_data)
+    if not token:
+        raise socketio.exceptions.ConnectionRefusedError("authentication required")
+    try:
+        claims = auth.read_token(token)
+        user = await asyncio.to_thread(store.user_by_id, claims["sub"])
+    except Exception:
+        raise socketio.exceptions.ConnectionRefusedError("invalid token")
+    if user is None or user.account_status != RecordStatus.ACTIVE.value:
+        raise socketio.exceptions.ConnectionRefusedError("account inactive")
+    if user.role not in {UserRole.SUPPORT_PERSON, UserRole.TEAMMATE}:
+        raise socketio.exceptions.ConnectionRefusedError("role not permitted")
+
+    uid = str(user.id)
+    await sio.save_session(sid, {"user_id": uid, "role": user.role.value, "name": user.full_name})
+    await sio.enter_room(sid, user_room(uid))
+    _heartbeats[uid] = time.time()
+
+    try:
+        active = await asyncio.to_thread(support_portal.active_incoming_call_for_user, uid)
+        if active:
+            await sio.emit("call:incoming", active, to=sid)
+    except Exception as exc:
+        log.warning("could not sync active incoming call for %s: %s", uid, exc)
+
+
+@sio.event
+async def disconnect(sid: str):
+    session = await sio.get_session(sid)
+    if session and session.get("user_id"):
+        log.debug("socket disconnected for user %s", session["user_id"])
+
+
+@sio.on("call:accept")
+async def on_call_accept(sid: str, data: dict | None = None):
+    session = await sio.get_session(sid)
+    uid = (session or {}).get("user_id")
+    if not uid:
+        return {"ok": False, "error": "unauthorized"}
+    invitation_id = str((data or {}).get("invitation_id") or (data or {}).get("escalation_id") or "").strip()
+    if not invitation_id:
+        return {"ok": False, "error": "invitation_id is required"}
+    try:
+        result = await accept_call(uid, invitation_id)
+        return {"ok": True, **result}
+    except support_portal.SupportError as exc:
+        return {"ok": False, "error": str(exc), "status": exc.status}
+    except Exception as exc:
+        log.exception("call:accept failed")
+        return {"ok": False, "error": str(exc)}
+
+
+@sio.on("call:decline")
+async def on_call_decline(sid: str, data: dict | None = None):
+    return await _handle_socket_decline(sid, data)
+
+
+@sio.on("call:reject")
+async def on_call_reject(sid: str, data: dict | None = None):
+    return await _handle_socket_decline(sid, data)
+
+
+async def _handle_socket_decline(sid: str, data: dict | None = None):
+    session = await sio.get_session(sid)
+    uid = (session or {}).get("user_id")
+    if not uid:
+        return {"ok": False, "error": "unauthorized"}
+    invitation_id = str((data or {}).get("invitation_id") or (data or {}).get("escalation_id") or "").strip()
+    if not invitation_id:
+        return {"ok": False, "error": "invitation_id is required"}
+    try:
+        result = await decline_call(uid, invitation_id)
+        return {"ok": True, **result}
+    except support_portal.SupportError as exc:
+        return {"ok": False, "error": str(exc), "status": exc.status}
+    except Exception as exc:
+        log.exception("call:decline failed")
+        return {"ok": False, "error": str(exc)}
+
+
+@sio.on("call:heartbeat")
+async def on_call_heartbeat(sid: str, _data: dict | None = None):
+    session = await sio.get_session(sid)
+    uid = (session or {}).get("user_id")
+    if not uid:
+        return {"ok": False, "error": "unauthorized"}
+    _heartbeats[uid] = time.time()
+    active = await asyncio.to_thread(support_portal.active_incoming_call_for_user, uid)
+    return {
+        "ok": True,
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "active_call": active,
+    }
+
+
+def _cancel_timer(invitation_id: str) -> None:
+    task = _timeout_tasks.pop(invitation_id, None)
+    if task and not task.done():
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            task.cancel()
+
+
+def _schedule_timeout(invitation_id: str, expires_at_iso: str | None) -> None:
+    _cancel_timer(invitation_id)
+    delay = float(support_portal.timeout_seconds())
+    if expires_at_iso:
+        try:
+            expires_at = datetime.fromisoformat(expires_at_iso)
+            delay = max(0.2, (expires_at - datetime.now(timezone.utc)).total_seconds())
+        except Exception:
+            pass
+
+    async def _wait_and_expire():
+        try:
+            await asyncio.sleep(delay)
+            await sweep_expired_calls()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            log.exception("timeout handler failed for %s", invitation_id)
+
+    try:
+        loop = asyncio.get_running_loop()
+        _timeout_tasks[invitation_id] = loop.create_task(_wait_and_expire())
+    except RuntimeError:
+        pass
+
+
+async def dispatch_incoming_call(escalation_id: str) -> dict | None:
+    """Emit call:incoming to the selected support person, start backend timer, and send Web Push."""
+    payload = await asyncio.to_thread(support_portal.incoming_call_payload, escalation_id)
+    if not payload or payload.get("status") != "PENDING":
+        return payload
+    uid = payload.get("teammate_id")
+    if uid:
+        await sio.emit("call:incoming", payload, room=user_room(uid))
+        _schedule_timeout(payload["invitation_id"], payload.get("expires_at"))
+        asyncio.create_task(_safe_push(uid, payload))
+    return payload
+
+
+async def _safe_push(user_id: str, payload: dict) -> None:
+    try:
+        await push.send_incoming_call_push(user_id, payload)
+    except Exception as exc:
+        log.warning("push dispatch error for %s: %s", user_id, exc)
+
+
+async def accept_call(user_id: str, escalation_id: str) -> dict:
+    accepted = await asyncio.to_thread(support_portal.accept_invitation, user_id, escalation_id)
+    _cancel_timer(escalation_id)
+    room_name = accepted["room_name"]
+    name = accepted["user_name"]
+    token = issue_livekit_token(
+        room_name,
+        f"teammate-{secrets.token_hex(3)}",
+        name,
+        {
+            "role": "teammate",
+            "account_role": accepted["user_role"],
+            "user_id": user_id,
+            "name": name,
+        },
+        ttl_minutes=10,
+    )
+    out = {
+        "invitation_id": escalation_id,
+        "room_name": room_name,
+        "token": token,
+        "livekit_url": os.getenv("LIVEKIT_URL", ""),
+        "role": "teammate",
+        "name": name,
+        "status": "ACCEPTED",
+        "invitation": accepted["invitation"],
+    }
+    await sio.emit("call:accepted", out, room=user_room(user_id))
+    return out
+
+
+async def decline_call(user_id: str, escalation_id: str) -> dict:
+    declined, room_name = await asyncio.to_thread(support_portal.decline_invitation, user_id, escalation_id)
+    _cancel_timer(escalation_id)
+    await sio.emit(
+        "call:declined",
+        {"invitation_id": escalation_id, "room_name": room_name, "status": "DECLINED"},
+        room=user_room(user_id),
+    )
+    next_id = await dispatch_next_for_room(room_name) if room_name else None
+    return {"invitation": declined, "next_invitation_id": next_id}
+
+
+async def dispatch_next_for_room(room_name: str) -> str | None:
+    if not room_name:
+        return None
+    next_id = await asyncio.to_thread(support_portal.invite_next, room_name)
+    if next_id:
+        await dispatch_incoming_call(next_id)
+    return next_id
+
+
+async def cancel_room_calls(room_name: str, reason: str = "Customer ended the meeting") -> list[dict]:
+    cancelled = await asyncio.to_thread(support_portal.cancel_pending_invitations, room_name, reason)
+    for item in cancelled:
+        _cancel_timer(item["invitation_id"])
+        if item["user_id"]:
+            await sio.emit("call:cancelled", item, room=user_room(item["user_id"]))
+    return cancelled
+
+
+async def notify_participant_event(
+    room_name: str,
+    event: str,
+    identity: str,
+    name: str,
+    role: str,
+) -> None:
+    session = await asyncio.to_thread(store.session_for_room, room_name)
+    targets: set[str] = set()
+    if session and session.assigned_teammate_id:
+        targets.add(str(session.assigned_teammate_id))
+    event_name = "call:participant:joined" if event == "joined" else "call:participant:left"
+    payload = {"room_name": room_name, "identity": identity, "name": name, "role": role}
+    for uid in targets:
+        await sio.emit(event_name, payload, room=user_room(uid))
+
+
+async def sweep_expired_calls() -> list[dict]:
+    expired = await asyncio.to_thread(support_portal.expire_due_invitations)
+    for item in expired:
+        _cancel_timer(item["invitation_id"])
+        if item["user_id"]:
+            await sio.emit(
+                "call:timeout",
+                {
+                    "invitation_id": item["invitation_id"],
+                    "room_name": item["room_name"],
+                    "status": "EXPIRED",
+                },
+                room=user_room(item["user_id"]),
+            )
+        if item["room_name"]:
+            await dispatch_next_for_room(item["room_name"])
+    return expired
+
+
+def start_sweeper() -> None:
+    global _sweeper_task
+    if _sweeper_task and not _sweeper_task.done():
+        return
+
+    async def _loop():
+        while True:
+            try:
+                await asyncio.sleep(2)
+                await sweep_expired_calls()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.exception("incoming call timeout sweeper error")
+
+    try:
+        _sweeper_task = asyncio.get_running_loop().create_task(_loop())
+    except RuntimeError:
+        pass
+
+
+def stop_sweeper() -> None:
+    global _sweeper_task
+    if _sweeper_task and not _sweeper_task.done():
+        _sweeper_task.cancel()
+    _sweeper_task = None
+    for task in list(_timeout_tasks.values()):
+        if not task.done():
+            task.cancel()
+    _timeout_tasks.clear()

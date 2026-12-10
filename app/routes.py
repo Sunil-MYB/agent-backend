@@ -105,6 +105,20 @@ def public_products():
         return []
 
 
+@router.get("/api/products/available")
+@router.get("/products/available")
+def available_products(
+    search: str = "",
+    category: str = "",
+    page: int = 1,
+    limit: int = 12,
+):
+    try:
+        return store.available_products(search=search, category=category, page=page, limit=limit)
+    except Exception as exc:
+        raise HTTPException(500, f"Could not load available products: {exc}")
+
+
 @router.get("/api/products")
 def products(authorization: str | None = Header(default=None)):
     _user(authorization, UserRole.ADMIN.value)

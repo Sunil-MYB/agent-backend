@@ -97,6 +97,8 @@ class Product(Base):
     slug: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     target_url: Mapped[str] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str | None] = mapped_column(String(120), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default=RecordStatus.ACTIVE.value, server_default=RecordStatus.ACTIVE.value, index=True)
     demo_credentials: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     crawl_status: Mapped[CrawlStatus] = mapped_column(

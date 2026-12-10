@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from . import db
 from .auth import hash_password
@@ -116,6 +116,75 @@ def public_products() -> list[dict]:
             select(Product).where(Product.status == "ACTIVE").order_by(Product.name)
         ).all()
         return [{"slug": p.slug, "name": p.name, "crawl_status": p.crawl_status.value} for p in rows]
+
+
+def available_products(search: str = "", category: str = "", page: int = 1, limit: int = 12) -> dict:
+    """Customer-facing active product catalog. Excludes internal URLs, credentials, and support details."""
+    safe_page = max(1, page)
+    safe_limit = max(1, min(limit, 50))
+    if not db.enabled():
+        return {"data": [], "total": 0, "page": safe_page, "limit": safe_limit, "categories": []}
+    init_and_seed()
+    with db.session_scope() as s:
+        base = select(Product).where(Product.status == "ACTIVE")
+        if category.strip():
+            base = base.where(func.lower(Product.category) == category.strip().lower())
+        if search.strip():
+            term = search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{term}%"
+            base = base.where(
+                func.lower(Product.name).like(like, escape="\\")
+                | func.lower(func.coalesce(Product.description, "")).like(like, escape="\\")
+            )
+        total = s.scalar(select(func.count()).select_from(base.subquery())) or 0
+        rows = s.scalars(
+            base.order_by(Product.name).offset((safe_page - 1) * safe_limit).limit(safe_limit)
+        ).all()
+        cats = s.scalars(
+            select(Product.category)
+            .where(Product.status == "ACTIVE", Product.category.is_not(None), Product.category != "")
+            .distinct()
+            .order_by(Product.category)
+        ).all()
+        return {
+            "data": [
+                {
+                    "id": str(p.id),
+                    "name": p.name,
+                    "slug": p.slug,
+                    "description": p.description or "",
+                    "thumbnailUrl": p.thumbnail_url or "",
+                    "category": p.category or "",
+                    "crawl_status": p.crawl_status.value,
+                }
+                for p in rows
+            ],
+            "total": total,
+            "page": safe_page,
+            "limit": safe_limit,
+            "categories": [c for c in cats if c],
+        }
+
+
+def resolve_active_product(product_id: str) -> dict | None:
+    """Look up an active product by UUID for server-side demo initiation."""
+    if not db.enabled():
+        return None
+    init_and_seed()
+    try:
+        uid = uuid.UUID(product_id)
+    except ValueError:
+        return None
+    with db.session_scope() as s:
+        p = s.get(Product, uid)
+        if p is None or p.status != "ACTIVE":
+            return None
+        return {
+            "id": str(p.id),
+            "name": p.name,
+            "slug": p.slug,
+            "target_url": p.target_url,
+        }
 
 
 def user_by_email(email: str) -> User | None:
@@ -234,16 +303,30 @@ def _product_out(p: Product) -> dict:
     }
 
 
-def open_demo_session(room: str, name: str, email: str, slug: str, guest_token: str) -> dict | None:
+def open_demo_session(
+    room: str,
+    name: str,
+    email: str,
+    slug: str,
+    guest_token: str,
+    product_id: str = "",
+) -> dict | None:
     """Insert a demo_sessions row. Returns None when the database is off."""
     if not db.enabled():
         return None
     init_and_seed()
     with db.session_scope() as s:
         product = None
-        if slug:
+        if product_id:
+            try:
+                product = s.scalar(
+                    select(Product).where(Product.id == uuid.UUID(product_id), Product.status == "ACTIVE")
+                )
+            except ValueError:
+                product = None
+        if product is None and slug:
             product = s.scalar(select(Product).where(Product.slug == _slug(slug), Product.status == "ACTIVE"))
-        if product is None:
+        if product is None and not product_id:
             product = s.scalar(select(Product).where(Product.status == "ACTIVE").order_by(Product.created_at))
         if product is None:
             return None
@@ -259,7 +342,12 @@ def open_demo_session(room: str, name: str, email: str, slug: str, guest_token: 
         )
         s.add(row)
         s.flush()
-        return {"session_id": str(row.id), "product_slug": product.slug, "guest_token": guest_token}
+        return {
+            "session_id": str(row.id),
+            "product_slug": product.slug,
+            "product_name": product.name,
+            "guest_token": guest_token,
+        }
 
 
 def session_for_room(room: str) -> DemoSession | None:

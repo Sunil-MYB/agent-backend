@@ -44,6 +44,8 @@ class ProductBody(BaseModel):
     demo_password: str = ""
     login_type: Literal["NONE", "EMAIL_PASSWORD", "USERNAME_PASSWORD", "SSO"] = "NONE"
     login_email: str = ""
+    thumbnail_url: str = ""
+    category: str = ""
 
 
 class ProductUpdate(BaseModel):
@@ -55,6 +57,8 @@ class ProductUpdate(BaseModel):
     demo_password: str | None = None
     login_type: Literal["NONE", "EMAIL_PASSWORD", "USERNAME_PASSWORD", "SSO"] | None = None
     login_email: str | None = None
+    thumbnail_url: str | None = None
+    category: str | None = None
 
 
 class AssignBody(BaseModel):
@@ -130,6 +134,8 @@ def add_product(body: ProductBody, authorization: str | None = Header(default=No
         login_type=body.login_type,
         login_email=body.login_email or body.demo_username,
         demo_password=body.demo_password,
+        thumbnail_url=body.thumbnail_url,
+        category=body.category,
     ))
 
 

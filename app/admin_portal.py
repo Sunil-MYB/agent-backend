@@ -183,9 +183,13 @@ def create_product(
     demo_password: str = "",
     login_type: str = "NONE",
     login_email: str = "",
+    thumbnail_url: str = "",
+    category: str = "",
 ) -> dict:
     init_and_seed()
     cleaned_url = _url(url)
+    cleaned_thumb = _optional_url(thumbnail_url)
+    cleaned_category = (category or "").strip()[:120] or None
     product_status = _status(status)
     name = name.strip()
     if not name:
@@ -201,6 +205,8 @@ def create_product(
             slug=slug,
             target_url=cleaned_url,
             description=description.strip() or None,
+            thumbnail_url=cleaned_thumb,
+            category=cleaned_category,
             status=product_status,
             demo_credentials=creds,
             product_map={},
@@ -236,6 +242,10 @@ def update_product(actor_id: str, product_id: str, fields: dict) -> dict:
             product.target_url = cleaned
         if "description" in fields:
             product.description = (fields["description"] or "").strip() or None
+        if "thumbnail_url" in fields:
+            product.thumbnail_url = _optional_url(fields["thumbnail_url"] or "")
+        if "category" in fields:
+            product.category = (fields["category"] or "").strip()[:120] or None
         if "status" in fields and fields["status"] is not None:
             product.status = _status(fields["status"])
         if any(key in fields for key in ("login_type", "login_email", "demo_password", "demo_username")):
@@ -379,6 +389,8 @@ def _product_detail(s, product: Product) -> dict:
         "target_url": product.target_url,
         "slug": product.slug,
         "description": product.description or "",
+        "thumbnail_url": product.thumbnail_url or "",
+        "category": product.category or "",
         "status": product.status,
         "crawl_status": product.crawl_status.value,
         "has_credentials": bool(creds.get("password")),
@@ -544,6 +556,16 @@ def _url(value: str) -> str:
     path = parsed.path.rstrip("/")
     query = f"?{parsed.query}" if parsed.query else ""
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}{query}"
+
+
+def _optional_url(value: str) -> str | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise PortalError("Thumbnail URL must start with http:// or https://")
+    return raw
 
 
 def _iso(value: datetime | None) -> str | None:

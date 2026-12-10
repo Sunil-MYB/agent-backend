@@ -64,6 +64,7 @@ class StartDemo(BaseModel):
     email: str = ""
     company: str = ""
     interest: str = ""
+    product_id: str = ""
     product_slug: str = ""
     product_url: str = ""
     product_username: str = ""
@@ -93,38 +94,61 @@ def health():
 
 
 @app.post("/api/session")
+@app.post("/api/demo/sessions")
+@app.post("/demo/sessions")
 def start_demo(body: StartDemo):
     """'Start Demo': new room straight away. The MetaMate agent auto-joins every new room."""
     room = f"demo-{secrets.token_hex(4)}"
-    url = body.product_url.strip()
-    if url:
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
-        if not is_public_http_url(url):
-            raise HTTPException(400, "Please enter a public website address (http or https).")
-    if url and body.product_password:
-        now = time.time()
-        for k in [k for k, v in _CREDS.items() if v["at"] < now - _CREDS_TTL]:
-            _CREDS.pop(k, None)
-        _CREDS[room] = {"username": body.product_username, "password": body.product_password, "at": now}
+    pid = body.product_id.strip()
+    url = ""
+    product_name = ""
+
+    if pid:
+        resolved = store.resolve_active_product(pid)
+        if resolved is None:
+            raise HTTPException(404, "Selected product was not found or is inactive.")
+        if not is_public_http_url(resolved["target_url"]):
+            raise HTTPException(400, "Registered product URL failed security validation.")
+        product_name = resolved["name"]
+    else:
+        url = body.product_url.strip()
+        if url:
+            if not url.startswith(("http://", "https://")):
+                url = "https://" + url
+            if not is_public_http_url(url):
+                raise HTTPException(400, "Please enter a public website address (http or https).")
+        if url and body.product_password:
+            now = time.time()
+            for k in [k for k, v in _CREDS.items() if v["at"] < now - _CREDS_TTL]:
+                _CREDS.pop(k, None)
+            _CREDS[room] = {"username": body.product_username, "password": body.product_password, "at": now}
+
     meta = {
         "role": "prospect", "name": body.name, "email": body.email, "company": body.company,
         "interest": body.interest, "product_url": url,
     }
+    if product_name:
+        meta["product_name"] = product_name
     guest_token = secrets.token_urlsafe(24)
     saved = None
     try:
-        saved = store.open_demo_session(room, body.name, body.email, body.product_slug, guest_token)
+        saved = store.open_demo_session(
+            room, body.name, body.email, body.product_slug, guest_token, product_id=pid
+        )
     except Exception:
         saved = None
+    if pid and saved is None:
+        raise HTTPException(500, "Could not create demo session for selected product.")
     if saved:
         meta["product_slug"] = saved["product_slug"]
+        product_name = saved.get("product_name") or product_name
     token = _token(room, f"prospect-{secrets.token_hex(3)}", body.name or "Guest", meta)
     return {
         "room": room,
         "token": token,
         "url": os.getenv("LIVEKIT_URL"),
         "guest_token": guest_token if saved else None,
+        "product_name": product_name or None,
     }
 
 

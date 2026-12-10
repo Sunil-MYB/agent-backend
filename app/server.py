@@ -2,15 +2,21 @@
 
 Run:  uvicorn app.server:app --port 8000
 """
+import hashlib
+import hmac
 import json
 import os
 import secrets
+import time
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from livekit import api
 from pydantic import BaseModel
+
+from .explore import is_public_http_url
+from .naming import agent_name
 
 load_dotenv()
 
@@ -34,6 +40,8 @@ def _token(room: str, identity: str, name: str, metadata: dict) -> str:
         .with_metadata(json.dumps(metadata))
         .with_grants(api.VideoGrants(room_join=True, room=room, can_publish=True,
                                      can_subscribe=True, can_publish_data=True))
+        # send the room to THIS machine's agent only (see app/naming.py)
+        .with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=agent_name())]))
         .to_jwt()
     )
 
@@ -43,6 +51,19 @@ class StartDemo(BaseModel):
     email: str = ""
     company: str = ""
     interest: str = ""
+    product_url: str = ""
+    product_username: str = ""
+    product_password: str = ""
+
+
+# Product logins typed by the prospect. Kept only in this process's memory, never in room metadata
+# (which every participant can read) and never sent to the LLM. The agent reads them once, then they are deleted.
+_CREDS: dict[str, dict] = {}
+_CREDS_TTL = 15 * 60
+
+
+def _internal_key() -> str:
+    return hashlib.sha256(("metamate-internal:" + os.getenv("LIVEKIT_API_SECRET", "")).encode()).hexdigest()
 
 
 @app.get("/api/health")
@@ -54,9 +75,32 @@ def health():
 def start_demo(body: StartDemo):
     """'Start Demo': new room straight away. The MetaMate agent auto-joins every new room."""
     room = f"demo-{secrets.token_hex(4)}"
-    meta = {"role": "prospect", **body.model_dump()}
+    url = body.product_url.strip()
+    if url:
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        if not is_public_http_url(url):
+            raise HTTPException(400, "Please enter a public website address (http or https).")
+    if url and body.product_password:
+        now = time.time()
+        for k in [k for k, v in _CREDS.items() if v["at"] < now - _CREDS_TTL]:
+            _CREDS.pop(k, None)
+        _CREDS[room] = {"username": body.product_username, "password": body.product_password, "at": now}
+    meta = {
+        "role": "prospect", "name": body.name, "email": body.email, "company": body.company,
+        "interest": body.interest, "product_url": url,
+    }
     token = _token(room, f"prospect-{secrets.token_hex(3)}", body.name or "Guest", meta)
     return {"room": room, "token": token, "url": os.getenv("LIVEKIT_URL")}
+
+
+@app.get("/api/internal/creds/{room}")
+def take_creds(room: str, x_internal_key: str | None = Header(default=None)):
+    """One-time read of a room's product login, for the MetaMate agent only."""
+    if not x_internal_key or not hmac.compare_digest(x_internal_key, _internal_key()):
+        raise HTTPException(403, "forbidden")
+    c = _CREDS.pop(room, None)
+    return {"username": c["username"], "password": c["password"]} if c else {}
 
 
 @app.get("/api/token")

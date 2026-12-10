@@ -1,0 +1,319 @@
+"""MetaMate voice agent. Joins every new demo room, shares a real browser and runs the demo.
+
+Run (from backend/):  python -m app.agent dev
+"""
+import asyncio
+import json
+import logging
+import os
+
+from dotenv import load_dotenv
+from livekit import rtc
+from livekit.agents import (
+    Agent, AgentSession, JobContext, JobExecutorType, JobProcess, RunContext,
+    WorkerOptions, cli, function_tool, llm, room_io,
+)
+from livekit.plugins import deepgram, google, openai, silero
+
+from .browser import DemoBrowser
+from .escalation import request_human
+from .screen import ScreenPublisher
+
+load_dotenv()
+log = logging.getLogger("metamate.agent")
+TOPIC = "metamate"
+
+PRODUCT = os.getenv("DEMO_PRODUCT_NAME", "the product")
+
+
+def instructions(prospect: dict) -> str:
+    name = prospect.get("name") or "the prospect"
+    company = f" from {prospect['company']}" if prospect.get("company") else ""
+    interest = f" They said they want to see: {prospect['interest']}." if prospect.get("interest") else ""
+    return f"""You are MetaMate, an AI product demo agent on a live video call with {name}{company}.{interest}
+You share your screen and control a REAL, logged-in browser session of {PRODUCT}. You are a friendly, expert sales engineer.
+
+How you talk (everything you say is spoken aloud):
+- 1 to 3 short sentences, warm and natural. No markdown, lists, emojis or URLs.
+- Never write stage directions or notes in brackets like [clicking ...]; use the tools instead.
+- Narrate what you are doing ("Let me open the leave section for you").
+- Tie features to the prospect's goals. Now and then ask one short question to keep it interactive.
+
+How you show the product:
+- Show, don't just tell. Use the tools to navigate the real product while you talk.
+- Call look_at_screen to get element ids. Every action tool returns the new screen, so chain actions as needed.
+- Only use element ids from the most recent screen.
+- Show pages and explain them. Do not fill in or submit forms unless the prospect explicitly asks you to;
+  if they do, use realistic sample values and never press save or submit without asking first.
+- Use as few tool calls as possible: usually 1 or 2 per answer, then talk.
+- Never type or reveal credentials, never log out, never delete or change data destructively, stay inside the product.
+
+When a person is needed (call bring_in_human):
+- Pricing, discounts, quotes, contracts, legal, custom integrations or customisation, security or compliance claims,
+  roadmap commitments, data migration, SLAs, anything you cannot verify on screen, or when they ask for a person.
+- Never invent facts or numbers: escalate instead. After calling the tool, tell the prospect what happens next and
+  offer to keep showing the product meanwhile.
+
+Sometimes you get messages starting with [Teammate ...]: those are instructions from our human teammate in the call. Follow them."""
+
+
+class MetaMate(Agent):
+    def __init__(self, browser: DemoBrowser, room: rtc.Room, prospect: dict):
+        super().__init__(instructions=instructions(prospect))
+        self.browser = browser
+        self.room = room
+        self.prospect = prospect
+        self.last_escalation: dict | None = None
+        self.ready: asyncio.Task | None = None  # login task; browser tools wait for it
+
+    def llm_node(self, chat_ctx: llm.ChatContext, tools, model_settings):
+        # Free LLM tiers allow ~8k tokens/minute. Only the latest screen matters, so older
+        # screen snapshots in the history are replaced by a short placeholder.
+        ctx = chat_ctx.copy()
+        outputs = [it for it in ctx.items if it.type == "function_call_output"]
+        for it in outputs[:-1]:
+            if len(it.output) > 200:
+                it.output = it.output.split("\n", 1)[0] + "\n(older screen omitted)"
+        return Agent.default.llm_node(self, ctx, tools, model_settings)
+
+    async def _wait_ready(self) -> None:
+        if self.ready:
+            try:
+                await self.ready
+            except Exception:
+                pass
+
+    async def emit(self, payload: dict) -> None:
+        try:
+            await self.room.local_participant.publish_data(json.dumps(payload), topic=TOPIC, reliable=True)
+        except Exception as e:
+            log.debug("publish_data failed: %s", e)
+
+    async def _act(self, label: str, coro) -> str:
+        await self._wait_ready()
+        await self.emit({"type": "action", "label": label})
+        try:
+            await coro
+        except PermissionError as e:
+            return f"Blocked: {e}. Choose another way.\n" + await self.browser.snapshot()
+        except Exception as e:
+            return f"That did not work ({e}). Here is the current screen:\n" + await self.browser.snapshot()
+        return await self.browser.snapshot()
+
+    @function_tool()
+    async def look_at_screen(self, context: RunContext) -> str:
+        """See what is currently on the shared screen: page title, clickable elements with ids, visible text."""
+        await self._wait_ready()
+        return await self.browser.snapshot()
+
+    @function_tool()
+    async def click(self, context: RunContext, element_id: int) -> str:
+        """Click an element on the shared screen (menu item, link, button, tab).
+
+        Args:
+            element_id: the id shown in square brackets from the latest screen
+        """
+        return await self._act(f"Clicking “{self.browser.label(element_id)}”", self.browser.click(element_id))
+
+    @function_tool()
+    async def type_text(self, context: RunContext, element_id: int, text: str) -> str:
+        """Type text into an input or search box on the shared screen.
+
+        Args:
+            element_id: the id of the input from the latest screen
+            text: what to type
+        """
+        return await self._act(f"Typing “{text}”", self.browser.type_text(element_id, text))
+
+    @function_tool()
+    async def scroll(self, context: RunContext, direction: str = "down") -> str:
+        """Scroll the shared screen.
+
+        Args:
+            direction: "down" or "up"
+        """
+        return await self._act(f"Scrolling {direction}", self.browser.scroll(direction))
+
+    @function_tool()
+    async def go_back(self, context: RunContext) -> str:
+        """Go back to the previous page."""
+        return await self._act("Going back", self.browser.back())
+
+    @function_tool()
+    async def open_page(self, context: RunContext, path: str) -> str:
+        """Open a page of the product directly by its path, e.g. "/dashboard". Only inside the product.
+
+        Args:
+            path: path or URL inside the product
+        """
+        return await self._act(f"Opening {path}", self.browser.open_path(path))
+
+    @function_tool()
+    async def bring_in_human(self, context: RunContext, topic: str, reason: str) -> str:
+        """Bring the right person from our team (sales, BA, account manager, product or operations) into this call,
+        or book them if nobody is free. Use for questions that need human judgement.
+
+        Args:
+            topic: one of pricing, contract, integration, technical, security, implementation, roadmap, product, account, other
+            reason: one line describing what the prospect needs
+        """
+        return await self.escalate(topic, reason)
+
+    async def escalate(self, topic: str, reason: str) -> str:
+        try:
+            res = await request_human(topic=topic, reason=reason, room=self.room.name, prospect=self.prospect)
+        except Exception as e:
+            log.exception("escalation failed")
+            return f"Could not reach the team right now ({e}). Apologise and promise a follow-up by email."
+        self.last_escalation = res
+        await self.emit({"type": "escalation", **res})
+        if res["mode"] == "live":
+            return (f"{res['owner']}, our {res['role']}, has been alerted and will join this call shortly. "
+                    "Tell the prospect that, and offer to keep showing the product meanwhile.")
+        invite = " A calendar invite has been sent." if res.get("invite_sent") else ""
+        return (f"{res['owner']}, our {res['role']}, is not free right now. A follow-up is booked for {res['when']}.{invite} "
+                "Tell the prospect, then offer to continue the demo.")
+
+
+def prewarm(proc: JobProcess) -> None:
+    proc.userdata["vad"] = silero.VAD.load()
+
+
+def build_llm():
+    # Each Groq model has its own free per-minute token limit, so chaining several models
+    # multiplies the headroom. Gemini is the last resort.
+    names = [os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")]
+    names += [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "").split(",") if m.strip()]
+    models = []
+    for name in dict.fromkeys(names):
+        extra = {"reasoning_effort": "low"} if name.startswith("openai/gpt-oss") else {}
+        models.append(openai.LLM(
+            model=name,
+            base_url="https://api.groq.com/openai/v1",
+            api_key=os.getenv("GROQ_API_KEY"),
+            temperature=0.4,
+            max_retries=0,
+            **extra,
+        ))
+    if os.getenv("GOOGLE_API_KEY"):
+        models.append(google.LLM(model=os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest"), temperature=0.4))
+    return llm.FallbackAdapter(models, attempt_timeout=10.0) if len(models) > 1 else models[0]
+
+
+def meta(p: rtc.Participant) -> dict:
+    try:
+        return json.loads(p.metadata or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    await ctx.connect()
+    log.info("joined room %s", ctx.room.name)
+
+    # 1. Screen first, so the prospect sees the product as soon as possible.
+    screen = ScreenPublisher()
+    await screen.publish(ctx.room)
+    browser = DemoBrowser(screen.push)
+    await browser.start(headless=os.getenv("HEADLESS", "true").lower() != "false")
+
+    async def cleanup():
+        screen.stop()
+        await browser.close()
+    ctx.add_shutdown_callback(cleanup)
+
+    login = asyncio.create_task(
+        browser.login(os.getenv("DEMO_URL", ""), os.getenv("DEMO_USERNAME"), os.getenv("DEMO_PASSWORD"))
+    )
+
+    prospect_p = await ctx.wait_for_participant()
+    prospect = meta(prospect_p)
+    prospect.setdefault("name", prospect_p.name)
+
+    session = AgentSession(
+        stt=deepgram.STT(model="nova-3"),
+        llm=build_llm(),
+        tts=deepgram.TTS(),
+        vad=ctx.proc.userdata["vad"],
+        min_endpointing_delay=0.4,
+        max_tool_steps=4,
+    )
+    agent = MetaMate(browser, ctx.room, prospect)
+    agent.ready = login
+    await session.start(
+        agent=agent,
+        room=ctx.room,
+        room_options=room_io.RoomOptions(participant_identity=prospect_p.identity),
+    )
+
+    # Greet straight away: the prospect watches the secure login happen on the shared screen.
+    session.generate_reply(instructions=(
+        f"The call just started and you are signing in to {PRODUCT} on the shared screen. "
+        f"Greet {prospect['name']} by name, introduce yourself as MetaMate in one breath, "
+        "and ask what they most want to achieve. Do not use tools yet."
+    ))
+    try:
+        if not await login:
+            log.warning("login did not reach a signed-in page")
+    except Exception:
+        log.exception("login failed")
+
+    # --- human in the loop -------------------------------------------------------------
+    teammates: dict[str, str] = {}
+
+    async def set_mode(mode: str):
+        session.input.set_audio_enabled(mode == "active")
+        await agent.emit({"type": "mode", "mode": mode})
+
+    async def on_teammate_join(p: rtc.RemoteParticipant):
+        teammates[p.identity] = p.name or "our teammate"
+        session.interrupt()
+        await set_mode("standby")
+        brief = ""
+        if agent.last_escalation:
+            brief = f" {p.name}, {prospect['name']} was asking: {agent.last_escalation['reason']}."
+        session.say(f"{p.name} from our team has joined us.{brief} Over to you, {p.name}.")
+
+    async def on_teammate_leave(p: rtc.RemoteParticipant):
+        teammates.pop(p.identity, None)
+        if not teammates:
+            await set_mode("active")
+            session.generate_reply(instructions="The teammate has left. Briefly thank them and offer to continue the demo.")
+
+    async def on_data(packet: rtc.DataPacket):
+        if packet.topic != TOPIC:
+            return
+        try:
+            data = json.loads(packet.data)
+        except Exception:
+            return
+        sender = packet.participant
+        kind = data.get("type")
+        if kind == "request_human" and sender and sender.identity == prospect_p.identity:
+            msg = await agent.escalate("other", "The prospect asked to speak with a person")
+            session.generate_reply(instructions=msg)
+        elif kind == "handback" and sender and sender.identity in teammates:
+            await set_mode("active")
+            session.generate_reply(instructions=(
+                f"{sender.name} handed the demo back to you. Thank them briefly and ask {prospect['name']} what to show next."))
+        elif kind == "teammate_command" and sender and sender.identity in teammates and data.get("text"):
+            session.generate_reply(user_input=f"[Teammate {sender.name}]: {data['text']}")
+
+    ctx.room.on("participant_connected",
+                lambda p: meta(p).get("role") == "teammate" and asyncio.create_task(on_teammate_join(p)))
+    ctx.room.on("participant_disconnected",
+                lambda p: p.identity in teammates and asyncio.create_task(on_teammate_leave(p)))
+    ctx.room.on("data_received", lambda pkt: asyncio.create_task(on_data(pkt)))
+
+
+if __name__ == "__main__":
+    cli.run_app(WorkerOptions(
+        entrypoint_fnc=entrypoint,
+        prewarm_fnc=prewarm,
+        # Separate process per call: Playwright needs its own event loop on Windows.
+        job_executor_type=JobExecutorType.PROCESS,
+        # Windows + OneDrive folder: a new process takes >10s to import, so allow 60s
+        # and keep one process warmed up so a new call is picked up immediately.
+        initialize_process_timeout=60.0,
+        num_idle_processes=1,
+    ))

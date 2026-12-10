@@ -1,0 +1,83 @@
+# MetaMate backend
+
+MetaThon 1.0 prototype: "MetaMate, your demo's best teammate". MetaMate joins a live video call, shares a real
+browser, logs in to the real product, walks the prospect through it by voice and brings the right person from the
+team into the same call when a question needs human judgement.
+
+This repo holds the token API and the voice agent. The web app is in the **agent-frontend** repo.
+
+## Core journey coverage
+
+| # | Requirement | Where |
+|---|---|---|
+| 1 | Start a live video call straight away | `POST /api/session` (`app/server.py`) creates a LiveKit room; the agent auto-joins (`app/agent.py`) |
+| 2 | Share its screen and navigate live | `app/browser.py` (Playwright) → `app/screen.py` (screen-share track) |
+| 3 | Real software, not slides | Real product at `DEMO_URL`, driven by tools in `app/agent.py` |
+| 4 | Log in securely | `DemoBrowser.login()`: credentials from server `.env` only, never sent to the LLM, password fields masked |
+| 5 | Calendar / third-party + assign owner | `app/escalation.py` + `app/gcal.py` (Google Calendar) + `app/notify.py` (Slack); teammate joins the same room |
+| 6 | Interactive conversational demo | LiveKit Agents: Deepgram STT/TTS + Groq LLM chain (Gemini fallback) with browser tools |
+
+## Architecture
+
+```
+Prospect browser (agent-frontend) ──WebRTC──► LiveKit Cloud room ◄──WebRTC── Teammate browser
+        │ POST /api/session                        ▲
+        ▼                                          │ voice + screen-share track + data events
+FastAPI (app/server.py)                    MetaMate agent (app/agent.py)
+  tokens for room join                       ├─ Deepgram STT / TTS, Silero VAD
+                                             ├─ Groq LLM chain (Gemini fallback) + browser tools
+                                             ├─ Playwright browser → screen track
+                                             └─ escalation: team.json → Google Calendar → Slack
+```
+
+## Setup (Windows)
+
+### Keys (all free / free tier)
+- LiveKit Cloud: https://cloud.livekit.io → project → Settings → API Keys
+- Deepgram: https://console.deepgram.com → API Keys
+- Groq: https://console.groq.com → API Keys
+- Gemini: https://aistudio.google.com/apikey
+- Slack incoming webhook: https://api.slack.com/apps → Create New App → Incoming Webhooks
+- Google Calendar (optional, for real booking): Google Cloud Console → enable Calendar API →
+  OAuth client "Desktop app" → save as `google_credentials.json` in this folder
+
+### Install
+```
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python -m playwright install chromium
+copy .env.example .env        # fill in the keys
+python -m app.agent download-files
+python -m app.google_auth     # one time, only if using Google Calendar
+```
+Edit `team.json` with your team's real names, roles and emails (their calendars must share free/busy with the
+connected Google account).
+
+### Run (two terminals, venv activated in both)
+```
+uvicorn app.server:app --port 8000
+python -m app.agent dev
+```
+Wait for `registered worker` and `process initialized` in the agent terminal, then start the frontend.
+
+Set `TEAM_ALWAYS_AVAILABLE=true` in `.env` to test the "join live" path outside working hours.
+
+## How the human handoff works
+1. Prospect asks something that needs judgement (or clicks "Talk to a person").
+2. MetaMate calls `bring_in_human(topic, reason)` → owner picked by topic from `team.json`.
+3. Free/busy check for the next 30 minutes:
+   - free → Slack alert with a Join button → teammate joins the same call → MetaMate briefs them and goes on standby.
+   - busy → Calendar event at the owner's next free slot, invites to owner + prospect, Slack alert.
+4. Teammate can type instructions to MetaMate ("show the leave list") and click "Hand back to MetaMate".
+
+## Guardrails
+- No clicks on logout / delete / remove style elements; never types into password fields; never leaves the product domain.
+- Demo account + fake data only (no production credentials, no confidential data). Secrets live only in `.env`, which is git-ignored.
+
+## Disclosure: AI-generated components and external dependencies
+- Code scaffolded with Claude Code (AI coding assistant) and reviewed by the team.
+- Runtime AI services: Groq (openai/gpt-oss-120b, qwen/qwen3.8-27b, openai/gpt-oss-20b), Google Gemini (fallback),
+  Deepgram (speech-to-text, text-to-speech), Silero VAD.
+- Infrastructure / libraries: LiveKit Cloud + LiveKit Agents, Playwright, FastAPI, Google Calendar API, Slack incoming webhooks.
+- Default demo product: OrangeHRM public demo (https://opensource-demo.orangehrmlive.com) with its published demo credentials.

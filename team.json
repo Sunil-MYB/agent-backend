@@ -1,0 +1,47 @@
+[
+  {
+    "id": "sales",
+    "name": "Karthik",
+    "role": "Sales Rep",
+    "email": "karthik@example.com",
+    "topics": ["pricing", "quote", "discount", "trial", "sales", "other"],
+    "timezone": "Asia/Kolkata",
+    "working_hours": [9, 21]
+  },
+  {
+    "id": "ba",
+    "name": "Arjun",
+    "role": "Business Analyst",
+    "email": "arjun@example.com",
+    "topics": ["integration", "technical", "custom", "workflow", "migration", "api", "security"],
+    "timezone": "Asia/Kolkata",
+    "working_hours": [9, 21]
+  },
+  {
+    "id": "am",
+    "name": "Priya",
+    "role": "Account Manager",
+    "email": "priya@example.com",
+    "topics": ["contract", "account", "billing", "renewal", "legal"],
+    "timezone": "Asia/Kolkata",
+    "working_hours": [9, 21]
+  },
+  {
+    "id": "product",
+    "name": "Meera",
+    "role": "Product Manager",
+    "email": "meera@example.com",
+    "topics": ["roadmap", "feature", "product", "feedback"],
+    "timezone": "Asia/Kolkata",
+    "working_hours": [10, 19]
+  },
+  {
+    "id": "ops",
+    "name": "Varun",
+    "role": "Operations",
+    "email": "varun@example.com",
+    "topics": ["onboarding", "implementation", "support", "operations", "sla"],
+    "timezone": "Asia/Kolkata",
+    "working_hours": [9, 21]
+  }
+]

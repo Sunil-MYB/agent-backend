@@ -1,4 +1,5 @@
 """Human-in-the-loop: pick the right owner, check their calendar, alert them or book a slot."""
+import asyncio
 import hashlib
 import json
 import logging
@@ -130,7 +131,7 @@ async def _notify_incoming_call(invitation_id: str) -> None:
 async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -> dict:
     from .support_portal import handoff_owner
 
-    kind, person = handoff_owner(room)
+    kind, person = await asyncio.to_thread(handoff_owner, room)
     if kind == "none":
         return {"mode": "none", "owner": "", "role": "", "topic": topic, "reason": reason}
     if kind == "owner" and person is not None:
@@ -144,7 +145,7 @@ async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -
             ignore_hours=True,
         )
     else:
-        owner = pick_owner(topic, reason)
+        owner = await asyncio.to_thread(pick_owner, topic, reason)
     if owner is None:
         return {"mode": "none", "owner": "", "role": "", "topic": topic, "reason": reason}
     free_now, next_slot = await _free_now_and_next_slot(owner)
@@ -159,7 +160,7 @@ async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -
             f"> {reason}\nAssigned owner: *{owner.name}* ({owner.role}). Please join now.",
             link,
         )
-        escalation_id = _record(room, owner, reason, prospect.get("last_question") or reason)
+        escalation_id = await asyncio.to_thread(_record, room, owner, reason, prospect.get("last_question") or reason)
         if escalation_id:
             await _notify_incoming_call(escalation_id)
         return {"mode": "live", "owner": owner.name, "role": owner.role, "topic": topic, "reason": reason,

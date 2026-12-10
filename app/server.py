@@ -13,16 +13,14 @@ import time
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from livekit import api
 from pydantic import BaseModel
 
 from .admin_routes import router as admin_router
+from . import calls, store
 from .routes import router
 from .support_routes import router as support_router
-from . import store
 
 from .explore import is_public_http_url
-from .naming import agent_name
 
 load_dotenv()
 
@@ -34,7 +32,11 @@ async def lifespan(_app: FastAPI):
     except Exception:
         # The call still starts from env and team.json when Postgres is down.
         pass
-    yield
+    calls.start_sweeper()
+    try:
+        yield
+    finally:
+        calls.stop_sweeper()
 
 
 app = FastAPI(title="MetaMate API", lifespan=lifespan)
@@ -47,23 +49,14 @@ app.add_middleware(
 app.include_router(router)
 app.include_router(admin_router)
 app.include_router(support_router)
+app.mount("/socket.io", calls.socket_app)
 
 
 def _token(room: str, identity: str, name: str, metadata: dict) -> str:
-    key, secret = os.getenv("LIVEKIT_API_KEY"), os.getenv("LIVEKIT_API_SECRET")
-    if not key or not secret:
-        raise HTTPException(500, "LIVEKIT_API_KEY / LIVEKIT_API_SECRET missing in backend/.env")
-    return (
-        api.AccessToken(key, secret)
-        .with_identity(identity)
-        .with_name(name)
-        .with_metadata(json.dumps(metadata))
-        .with_grants(api.VideoGrants(room_join=True, room=room, can_publish=True,
-                                     can_subscribe=True, can_publish_data=True))
-        # send the room to THIS machine's agent only (see app/naming.py)
-        .with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=agent_name())]))
-        .to_jwt()
-    )
+    try:
+        return calls.issue_livekit_token(room, identity, name, metadata)
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc))
 
 
 class StartDemo(BaseModel):
@@ -142,6 +135,49 @@ def take_creds(room: str, x_internal_key: str | None = Header(default=None)):
         raise HTTPException(403, "forbidden")
     c = _CREDS.pop(room, None)
     return {"username": c["username"], "password": c["password"]} if c else {}
+
+
+class InternalIncomingBody(BaseModel):
+    invitation_id: str
+
+
+class InternalCancelBody(BaseModel):
+    room_name: str
+    reason: str = "Customer ended the meeting"
+
+
+class InternalParticipantBody(BaseModel):
+    room_name: str
+    event: str
+    identity: str
+    name: str = ""
+    role: str = ""
+
+
+def _require_internal(x_internal_key: str | None) -> None:
+    if not x_internal_key or not hmac.compare_digest(x_internal_key, _internal_key()):
+        raise HTTPException(403, "forbidden")
+
+
+@app.post("/api/internal/calls/incoming")
+async def internal_incoming_call(body: InternalIncomingBody, x_internal_key: str | None = Header(default=None)):
+    _require_internal(x_internal_key)
+    payload = await calls.dispatch_incoming_call(body.invitation_id)
+    return {"ok": bool(payload), "payload": payload}
+
+
+@app.post("/api/internal/calls/cancel")
+async def internal_cancel_call(body: InternalCancelBody, x_internal_key: str | None = Header(default=None)):
+    _require_internal(x_internal_key)
+    cancelled = await calls.cancel_room_calls(body.room_name, body.reason)
+    return {"ok": True, "cancelled": len(cancelled)}
+
+
+@app.post("/api/internal/calls/participant")
+async def internal_participant_event(body: InternalParticipantBody, x_internal_key: str | None = Header(default=None)):
+    _require_internal(x_internal_key)
+    await calls.notify_participant_event(body.room_name, body.event, body.identity, body.name, body.role)
+    return {"ok": True}
 
 
 @app.get("/api/token")

@@ -4,15 +4,30 @@ from typing import Literal
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
+from . import calls, push, support_portal
 from .models import UserRole
 from .routes import _user
-from . import support_portal
 
 router = APIRouter()
 
 
 class AvailabilityBody(BaseModel):
     availability_status: Literal["AVAILABLE", "BUSY", "AWAY", "OFFLINE"]
+
+
+class PushKeys(BaseModel):
+    p256dh: str
+    auth: str
+
+
+class PushSubscribeBody(BaseModel):
+    endpoint: str
+    keys: PushKeys
+    user_agent: str = ""
+
+
+class PushUnsubscribeBody(BaseModel):
+    endpoint: str
 
 
 def _support(authorization: str | None):
@@ -56,16 +71,62 @@ def handoffs(authorization: str | None = Header(default=None)):
     return _call(lambda: support_portal.requests(str(user.id)))
 
 
-@router.post("/api/support/handoff-requests/{escalation_id}/accept")
-def accept(escalation_id: str, authorization: str | None = Header(default=None)):
+@router.get("/api/support/handoff-requests/active")
+def active_handoff(authorization: str | None = Header(default=None)):
     user = _support(authorization)
-    return _call(lambda: support_portal.accept(str(user.id), escalation_id))
+    return {"active_call": support_portal.active_incoming_call_for_user(str(user.id))}
+
+
+@router.get("/api/support/handoff-requests/{escalation_id}")
+def handoff_detail(escalation_id: str, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    return _call(lambda: support_portal.get_invitation_for_user(str(user.id), escalation_id))
+
+
+@router.post("/api/support/handoff-requests/{escalation_id}/accept")
+async def accept(escalation_id: str, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    try:
+        return await calls.accept_call(str(user.id), escalation_id)
+    except support_portal.SupportError as exc:
+        raise HTTPException(exc.status, str(exc))
 
 
 @router.post("/api/support/handoff-requests/{escalation_id}/decline")
-def decline(escalation_id: str, authorization: str | None = Header(default=None)):
+async def decline(escalation_id: str, authorization: str | None = Header(default=None)):
     user = _support(authorization)
-    return _call(lambda: support_portal.decline(str(user.id), escalation_id))
+    try:
+        return await calls.decline_call(str(user.id), escalation_id)
+    except support_portal.SupportError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@router.get("/api/support/push/vapid-key")
+def vapid_key(authorization: str | None = Header(default=None)):
+    _support(authorization)
+    return {"public_key": push.public_vapid_key()}
+
+
+@router.post("/api/support/push/subscribe")
+def subscribe_push(body: PushSubscribeBody, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    try:
+        return push.save_subscription(
+            str(user.id),
+            body.endpoint,
+            body.keys.p256dh,
+            body.keys.auth,
+            body.user_agent,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.delete("/api/support/push/subscribe")
+def unsubscribe_push(body: PushUnsubscribeBody, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    push.remove_subscription(str(user.id), body.endpoint)
+    return {"ok": True}
 
 
 @router.get("/api/support/meetings")

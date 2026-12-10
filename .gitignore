@@ -3,6 +3,7 @@
 google_credentials.json
 google_credentials*.json*
 google_token.json
+.vapid.json
 
 # python
 .venv/

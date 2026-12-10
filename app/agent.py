@@ -237,6 +237,16 @@ async def pick_target(room: str, prospect: dict) -> tuple[str, str | None, str |
     return url, user, pwd, name
 
 
+async def _post_internal(path: str, payload: dict) -> None:
+    backend = os.getenv("BACKEND_INTERNAL_URL", "http://localhost:8000").rstrip("/")
+    key = hashlib.sha256(("metamate-internal:" + os.getenv("LIVEKIT_API_SECRET", "")).encode()).hexdigest()
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            await client.post(f"{backend}{path}", headers={"x-internal-key": key}, json=payload)
+    except Exception as e:
+        log.debug("internal call %s failed: %s", path, e)
+
+
 def meta(p: rtc.Participant) -> dict:
     try:
         return json.loads(p.metadata or "{}")
@@ -264,6 +274,10 @@ async def entrypoint(ctx: JobContext) -> None:
     async def cleanup():
         screen.stop()
         await browser.close()
+        await _post_internal("/api/internal/calls/cancel", {
+            "room_name": ctx.room.name,
+            "reason": "The customer meeting has ended",
+        })
         try:
             await asyncio.to_thread(store.complete_session, ctx.room.name)
         except Exception:
@@ -295,6 +309,23 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     agent = MetaMate(browser, ctx.room, prospect, product)
     agent.ready = login
+
+    def on_conversation_item(ev) -> None:
+        item = getattr(ev, "item", None)
+        role = getattr(item, "role", None)
+        text = getattr(item, "text_content", None)
+        if not text:
+            return
+        if role == "user":
+            prospect["last_question"] = text
+            speaker = "PROSPECT"
+        elif role == "assistant":
+            speaker = "AGENT"
+        else:
+            return
+        asyncio.create_task(asyncio.to_thread(store.append_transcript, ctx.room.name, speaker, text))
+
+    session.on("conversation_item_added", on_conversation_item)
     await session.start(
         agent=agent,
         room=ctx.room,
@@ -349,12 +380,39 @@ async def entrypoint(ctx: JobContext) -> None:
         session.say(f"{p.name} from our team has joined us.{brief} Over to you, {p.name}.")
         await asyncio.to_thread(store.mark_teammate_joined, ctx.room.name, p.name or "")
         await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", f"{p.name} joined the call")
+        await _post_internal("/api/internal/calls/participant", {
+            "room_name": ctx.room.name,
+            "event": "joined",
+            "identity": p.identity,
+            "name": p.name or "Support",
+            "role": "teammate",
+        })
 
     async def on_teammate_leave(p: rtc.RemoteParticipant):
         teammates.pop(p.identity, None)
+        await _post_internal("/api/internal/calls/participant", {
+            "room_name": ctx.room.name,
+            "event": "left",
+            "identity": p.identity,
+            "name": p.name or "Support",
+            "role": "teammate",
+        })
         if not teammates:
             await set_mode("active")
             session.generate_reply(instructions="The teammate has left. Briefly thank them and offer to continue the demo.")
+
+    async def on_prospect_leave(p: rtc.RemoteParticipant):
+        await _post_internal("/api/internal/calls/cancel", {
+            "room_name": ctx.room.name,
+            "reason": "The customer left the meeting",
+        })
+        await _post_internal("/api/internal/calls/participant", {
+            "room_name": ctx.room.name,
+            "event": "left",
+            "identity": p.identity,
+            "name": p.name or prospect.get("name") or "Customer",
+            "role": "prospect",
+        })
 
     async def on_data(packet: rtc.DataPacket):
         if packet.topic != TOPIC:
@@ -382,10 +440,15 @@ async def entrypoint(ctx: JobContext) -> None:
             await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", data["text"])
             session.generate_reply(user_input=f"[Teammate {sender.name}]: {data['text']}")
 
+    def on_participant_disconnected(p: rtc.RemoteParticipant):
+        if p.identity in teammates:
+            asyncio.create_task(on_teammate_leave(p))
+        elif p.identity == prospect_p.identity:
+            asyncio.create_task(on_prospect_leave(p))
+
     ctx.room.on("participant_connected",
                 lambda p: meta(p).get("role") == "teammate" and asyncio.create_task(on_teammate_join(p)))
-    ctx.room.on("participant_disconnected",
-                lambda p: p.identity in teammates and asyncio.create_task(on_teammate_leave(p)))
+    ctx.room.on("participant_disconnected", on_participant_disconnected)
     ctx.room.on("data_received", lambda pkt: asyncio.create_task(on_data(pkt)))
 
 

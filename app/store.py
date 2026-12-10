@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import select
@@ -342,9 +342,17 @@ def _member_out(row: User) -> dict:
     }
 
 
-def record_escalation(room: str, user_id: str, reason: str, question: str) -> str | None:
+def record_escalation(
+    room: str,
+    user_id: str,
+    reason: str,
+    question: str,
+    timeout_seconds: int | None = None,
+) -> str | None:
     if not db.enabled() or not user_id:
         return None
+    timeout = timeout_seconds if timeout_seconds is not None else max(1, int(os.getenv("HANDOFF_TIMEOUT_SECONDS", "60")))
+    now = datetime.now(timezone.utc)
     with db.session_scope() as s:
         row = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
         if row is None:
@@ -356,6 +364,8 @@ def record_escalation(room: str, user_id: str, reason: str, question: str) -> st
             trigger_reason=reason,
             prospect_question=question,
             status=EscalationStatus.PINGED,
+            pinged_at=now,
+            expires_at=now + timedelta(seconds=timeout),
         )
         s.add(esc)
         s.flush()
@@ -406,15 +416,22 @@ def mark_teammate_joined(room: str, name: str) -> None:
         demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
         if demo is None:
             return
-        user = s.scalar(select(User).where(User.full_name == name, User.role == UserRole.TEAMMATE))
+        user = s.scalar(
+            select(User).where(
+                User.full_name == name,
+                User.role.in_([UserRole.TEAMMATE, UserRole.SUPPORT_PERSON]),
+            )
+        )
         esc = s.scalar(
             select(Escalation)
             .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.PINGED)
             .order_by(Escalation.pinged_at.desc())
         )
         if esc and (user is None or esc.teammate_id == user.id):
+            now = datetime.now(timezone.utc)
             esc.status = EscalationStatus.ACCEPTED
-            esc.joined_at = datetime.now(timezone.utc)
+            esc.joined_at = now
+            esc.responded_at = esc.responded_at or now
             demo.assigned_teammate_id = esc.teammate_id
             demo.mode = SessionMode.AI_WITH_HUMAN
 
@@ -514,5 +531,6 @@ def _escalation_out(esc: Escalation, demo: DemoSession | None) -> dict:
         "prospect_question": esc.prospect_question,
         "status": esc.status.value,
         "pinged_at": esc.pinged_at.isoformat() if esc.pinged_at else None,
+        "expires_at": esc.expires_at.isoformat() if esc.expires_at else None,
         "joined_at": esc.joined_at.isoformat() if esc.joined_at else None,
     }

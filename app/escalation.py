@@ -1,4 +1,5 @@
 """Human-in-the-loop: pick the right owner, check their calendar, alert them or book a slot."""
+import hashlib
 import json
 import logging
 import os
@@ -7,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from . import gcal
 from .notify import notify_owner
@@ -99,13 +102,29 @@ async def _free_now_and_next_slot(m: Member) -> tuple[bool, datetime | None]:
     return free_now, None
 
 
-def _record(room: str, owner: Member, reason: str) -> str | None:
+def _record(room: str, owner: Member, reason: str, question: str = "") -> str | None:
     try:
         from .store import record_escalation
-        return record_escalation(room, owner.user_id, reason, reason)
+        return record_escalation(room, owner.user_id, reason, question or reason)
     except Exception:
         log.exception("could not store escalation")
         return None
+
+
+async def _notify_incoming_call(invitation_id: str) -> None:
+    if not invitation_id:
+        return
+    backend = os.getenv("BACKEND_INTERNAL_URL", "http://localhost:8000").rstrip("/")
+    key = hashlib.sha256(("metamate-internal:" + os.getenv("LIVEKIT_API_SECRET", "")).encode()).hexdigest()
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            await client.post(
+                f"{backend}/api/internal/calls/incoming",
+                headers={"x-internal-key": key},
+                json={"invitation_id": invitation_id},
+            )
+    except Exception as exc:
+        log.debug("could not notify socket server for incoming call %s: %s", invitation_id, exc)
 
 
 async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -> dict:
@@ -140,7 +159,9 @@ async def request_human(*, topic: str, reason: str, room: str, prospect: dict) -
             f"> {reason}\nAssigned owner: *{owner.name}* ({owner.role}). Please join now.",
             link,
         )
-        escalation_id = _record(room, owner, reason)
+        escalation_id = _record(room, owner, reason, prospect.get("last_question") or reason)
+        if escalation_id:
+            await _notify_incoming_call(escalation_id)
         return {"mode": "live", "owner": owner.name, "role": owner.role, "topic": topic, "reason": reason,
                 "escalation_id": escalation_id}
 

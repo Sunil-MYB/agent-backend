@@ -6,6 +6,7 @@ from sqlalchemy import text
 from . import db
 
 MIGRATION = Path(__file__).resolve().parent.parent / "migrations" / "001_admin_portal.sql"
+MIGRATION_CALLS = Path(__file__).resolve().parent.parent / "migrations" / "002_incoming_calls.sql"
 
 
 def apply_admin_migration() -> None:
@@ -13,8 +14,12 @@ def apply_admin_migration() -> None:
     with eng.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         conn.execute(text("ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'SUPPORT_PERSON'"))
         conn.execute(text("ALTER TYPE availability_status ADD VALUE IF NOT EXISTS 'AWAY'"))
+        conn.execute(text("ALTER TYPE escalation_status ADD VALUE IF NOT EXISTS 'EXPIRED'"))
+        conn.execute(text("ALTER TYPE escalation_status ADD VALUE IF NOT EXISTS 'CANCELLED'"))
 
     statements = _statements(MIGRATION.read_text(encoding="utf-8"))
+    if MIGRATION_CALLS.exists():
+        statements += _statements(MIGRATION_CALLS.read_text(encoding="utf-8"))
     with eng.begin() as conn:
         for statement in statements:
             conn.execute(text(statement))

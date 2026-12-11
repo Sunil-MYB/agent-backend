@@ -14,6 +14,8 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 from app import db  # noqa: E402
+from app.auth import hash_password  # noqa: E402
+from app.models import Availability, User, UserRole  # noqa: E402
 from app.server import app  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -75,12 +77,21 @@ def run(client, suffix: str, admin_email: str, admin_password: str, teammate_pas
     bad = client.post("/api/auth/admin/login", json={"email": admin_email, "password": "not-the-password"})
     check("admin login rejects a wrong password", bad.status_code == 401, detail_of(bad))
 
-    teammate = client.post("/api/auth/login", json={"email": "karthik@example.com", "password": teammate_password})
+    teammate_email = f"portal-test-{suffix}-teammate@example.com"
+    with db.session_scope() as s:
+        s.add(User(
+            email=teammate_email,
+            password_hash=hash_password(teammate_password),
+            full_name="Portal Test Teammate",
+            role=UserRole.TEAMMATE,
+            availability_status=Availability.OFFLINE,
+        ))
+    teammate = client.post("/api/auth/login", json={"email": teammate_email, "password": teammate_password})
     check("teammate can still log in", teammate.status_code == 200, detail_of(teammate))
     if teammate.status_code == 200:
         blocked = client.get("/api/admin/products", headers={"authorization": f"Bearer {teammate.json()['token']}"})
         check("teammate cannot open admin APIs", blocked.status_code == 403, detail_of(blocked))
-        admin_form = client.post("/api/auth/admin/login", json={"email": "karthik@example.com", "password": teammate_password})
+        admin_form = client.post("/api/auth/admin/login", json={"email": teammate_email, "password": teammate_password})
         check("teammate cannot use admin login", admin_form.status_code == 403, detail_of(admin_form))
 
     missing = client.get("/api/admin/products")

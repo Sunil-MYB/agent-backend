@@ -63,7 +63,9 @@ def _seed(s) -> None:
         s.add(admin)
         s.flush()
 
-    if TEAM_FILE.exists():
+    # team.json holds sample teammates. Real teammates come from the admin portal,
+    # so the file is only seeded when SEED_TEAM_FROM_FILE is turned on.
+    if TEAM_FILE.exists() and os.getenv("SEED_TEAM_FROM_FILE", "false").strip().lower() in {"1", "true", "yes"}:
         seed_password = os.getenv("TEAMMATE_SEED_PASSWORD", "teammate-dev")
         for row in json.loads(TEAM_FILE.read_text(encoding="utf-8")):
             email = row["email"].strip().lower()
@@ -463,14 +465,14 @@ def append_transcript(
 
 
 def team_members() -> list[dict] | None:
-    """AVAILABLE support members (SUPPORT_PERSON and TEAMMATE), or None when the database is not configured."""
+    """AVAILABLE support persons, or None when the database is not configured. Teammates are not handed calls."""
     if not db.enabled():
         return None
     init_and_seed()
     with db.session_scope() as s:
         rows = s.scalars(
             select(User).where(
-                User.role.in_([UserRole.SUPPORT_PERSON, UserRole.TEAMMATE]),
+                User.role == UserRole.SUPPORT_PERSON,
                 User.account_status == "ACTIVE",
                 User.availability_status == Availability.AVAILABLE,
             )

@@ -94,6 +94,9 @@ def login(body: LoginBody):
 @router.get("/api/me")
 def me(authorization: str | None = Header(default=None)):
     user = _user(authorization)
+    if user.role == UserRole.SUPPORT_PERSON:
+        from . import support_portal
+        return support_portal.profile(str(user.id))
     return store.public_user(user)
 
 

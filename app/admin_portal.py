@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from . import db
 from .auth import hash_password
 from .models import AdminAuditLog, Product, ProductSupportAssignment, RecordStatus, User, UserRole
-from .store import _slug, init_and_seed
+from .store import _slug, init_and_seed, normalize_product_url
 
 DEPARTMENTS = ("Sales", "Account Manager", "Business Analyst", "Pre-sales", "Product", "Technical Support")
 LOGIN_TYPES = ("NONE", "EMAIL_PASSWORD", "USERNAME_PASSWORD", "SSO")
@@ -461,11 +461,13 @@ def _product_or_404(s, product_id: str) -> Product:
 
 
 def _ensure_url_free(s, url: str, ignore_id: uuid.UUID | None = None) -> None:
-    query = select(Product).where(Product.target_url == url)
+    norm = normalize_product_url(url) or url
+    query = select(Product)
     if ignore_id is not None:
         query = query.where(Product.id != ignore_id)
-    if s.scalar(query):
-        raise PortalError("That product URL is already onboarded", 409)
+    for row in s.scalars(query).all():
+        if row.target_url == url or normalize_product_url(row.target_url) == norm:
+            raise PortalError("That product URL is already onboarded", 409)
 
 
 def _free_slug(s, base: str) -> str:
@@ -553,9 +555,7 @@ def _url(value: str) -> str:
         raise PortalError("Product URL must start with http:// or https://")
     if parsed.username or parsed.password:
         raise PortalError("Product URL must not include a username or password")
-    path = parsed.path.rstrip("/")
-    query = f"?{parsed.query}" if parsed.query else ""
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}{query}"
+    return normalize_product_url(raw) or f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
 
 
 def _optional_url(value: str) -> str | None:

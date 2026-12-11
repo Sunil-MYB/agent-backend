@@ -206,7 +206,7 @@ def _build_meeting_context(session_id: uuid.UUID) -> dict:
         if demo.status not in {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}:
             raise RuntimeError("Meeting is still active; reports are generated only after the meeting ends")
 
-        product = s.get(Product, demo.product_id)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
         teammate = s.get(User, demo.assigned_teammate_id) if demo.assigned_teammate_id else None
         accepted_esc = s.scalars(
             select(Escalation)
@@ -246,7 +246,7 @@ def _build_meeting_context(session_id: uuid.UUID) -> dict:
         overview = {
             "meeting_id": str(demo.id),
             "room_name": demo.room_name,
-            "product_id": str(demo.product_id),
+            "product_id": str(demo.product_id) if demo.product_id else "",
             "product_name": product.name if product else "",
             "customer_name": demo.prospect_name or "Customer",
             "customer_email": demo.prospect_email or "Not provided",
@@ -869,7 +869,7 @@ def list_reports_for_admin(
     with db.session_scope() as s:
         stmt = (
             select(DemoSession, Product, User, MeetingReport)
-            .join(Product, DemoSession.product_id == Product.id)
+            .outerjoin(Product, DemoSession.product_id == Product.id)
             .outerjoin(User, DemoSession.assigned_teammate_id == User.id)
             .outerjoin(MeetingReport, MeetingReport.meeting_id == DemoSession.id)
             .where(DemoSession.status.in_(ended_statuses))
@@ -953,8 +953,8 @@ def list_reports_for_admin(
             items.append({
                 "meeting_id": str(demo.id),
                 "room_name": demo.room_name,
-                "product_id": str(prod.id),
-                "product_name": prod.name,
+                "product_id": str(prod.id) if prod else "",
+                "product_name": prod.name if prod else "Custom URL Demo",
                 "customer_name": demo.prospect_name,
                 "customer_email": demo.prospect_email,
                 "meeting_date": demo.started_at.strftime("%Y-%m-%d") if demo.started_at else "",
@@ -1001,7 +1001,7 @@ def get_report_detail(meeting_id: str | uuid.UUID) -> dict | None:
         demo = s.get(DemoSession, mid)
         if demo is None:
             return None
-        prod = s.get(Product, demo.product_id)
+        prod = s.get(Product, demo.product_id) if demo.product_id else None
         teammate = s.get(User, demo.assigned_teammate_id) if demo.assigned_teammate_id else None
         report = s.scalar(select(MeetingReport).where(MeetingReport.meeting_id == mid))
         shots = screenshots.list_screenshots(mid)
@@ -1032,8 +1032,8 @@ def get_report_detail(meeting_id: str | uuid.UUID) -> dict | None:
             "model_name": None,
         }
         out.update({
-            "product_id": str(demo.product_id),
-            "product_name": prod.name if prod else "",
+            "product_id": str(demo.product_id) if demo.product_id else "",
+            "product_name": prod.name if prod else "Custom URL Demo",
             "customer_name": demo.prospect_name,
             "customer_email": demo.prospect_email,
             "support_person_name": teammate.full_name if teammate else None,

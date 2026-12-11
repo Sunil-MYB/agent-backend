@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 
 from dotenv import load_dotenv
@@ -32,6 +33,99 @@ from .takeover import SupportTakeoverCoordinator
 load_dotenv()
 log = logging.getLogger("metamate.agent")
 TOPIC = "metamate"
+
+
+from dataclasses import dataclass
+from typing import Literal
+
+VoiceIntentName = Literal[
+    "END_MEETING",
+    "REQUEST_HUMAN",
+    "CANCEL_HANDOFF",
+    "CONTINUE_DEMO",
+    "GENERAL_QUESTION",
+    "UNKNOWN",
+]
+
+
+@dataclass(frozen=True)
+class VoiceIntent:
+    intent: VoiceIntentName
+    is_ambiguous: bool = False
+    reason: str = ""
+
+
+_NEG_OR_HESITANT_END_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|didn'?t|not\s+(?:want|ready|yet)|never\s+mind|before\s+we\s+end|haven'?t\s+finished|when\s+to\s+end|whether\s+to\s+end|discuss\s+when)\b|\?",
+    re.I,
+)
+_EXPLICIT_END_RE = re.compile(
+    r"\b(?:end\s+(?:the|this)\s+(?:call|meeting|demo|session)|finish\s+(?:the|this)\s+(?:call|meeting|demo)|please\s+disconnect|disconnect\s+(?:the\s+call|now)|hang\s+up(?:\s+now|\s+please|\s+the\s+call)?|i(?:'m|\s+am)\s+done(?:\s+(?:here|now|with\s+(?:the|this)\s+(?:demo|call|meeting)))?|i\s+want\s+to\s+leave|that(?:'s|\s+is)\s+all\s*,?\s*(?:thank\s+you|thanks)|you\s+can\s+end\s+(?:the|this)\s+(?:meeting|call|demo)(?:\s+now)?)\b",
+    re.I,
+)
+_CANCEL_HANDOFF_RE = re.compile(
+    r"\b(?:cancel\s+(?:the\s+)?(?:handoff|support(?:\s+request|\s+call)?|escalation|human\s+request)|never\s*mind\s+(?:about\s+)?(?:support|a\s+person|the\s+human|calling)|don'?t\s+(?:bring\s+in|call|connect)\s+(?:support|a\s+person|anyone)|no\s+need\s+(?:for|to\s+talk\s+to)\s+(?:support|a\s+person|anyone))\b",
+    re.I,
+)
+_NEG_OR_PAST_HANDOFF_RE = re.compile(
+    r"\b(?:already\s+(?:talked|spoke|spoken|connected|chatted)|don'?t\s+want|do\s+not\s+want|no\s+need|not\s+now|don'?t\s+connect|do\s+not\s+connect|don'?t\s+call|do\s+not\s+call|stop\s+calling)\b",
+    re.I,
+)
+_HUMAN_HANDOFF_RE = re.compile(
+    r"\b(?:(?:talk|speak|connect|transfer|hand(?:\s+me)?\s+over|put\s+me\s+through|reach|get)\s+(?:me\s+)?(?:(?:to|with)\s+)?(?:a\s+|an\s+|your\s+|the\s+)?(?:human|real\s+person|person|support(?:\s+(?:person|team|agent|specialist|rep|representative))?|specialist|someone(?:\s+from\s+(?:your|the)\s+team)?|your\s+team|teammate|(?:human|live|support)\s+agent)"
+    r"|(?:need|want)\s+(?:to\s+(?:talk|speak)\s+(?:to|with)\s+)?(?:a\s+|an\s+|your\s+|the\s+)?(?:human|real\s+person|person|support(?:\s+(?:person|team|specialist))?|specialist|technical\s+assistance)"
+    r"|(?:can|could)\s+(?:someone(?:\s+from\s+(?:your|the)\s+team)?|a\s+human|your\s+(?:support\s+)?team)\s+(?:help|assist)\s+me"
+    r"|(?:bring\s+in|call\s+in|get\s+me)\s+(?:a\s+|your\s+)?(?:human|support(?:\s+(?:person|team|specialist))?|specialist|person))\b",
+    re.I,
+)
+_CONTINUE_DEMO_RE = re.compile(
+    r"\b(?:continue\s+(?:the\s+)?demo|keep\s+(?:showing|going)|show\s+me|open\s+|go\s+back|let'?s\s+continue|back\s+to\s+the\s+demo)\b",
+    re.I,
+)
+
+
+def classify_voice_intent(text: str) -> VoiceIntent:
+    """Classify finalized customer utterance across structured MetaMate intents."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return VoiceIntent("UNKNOWN", reason="empty")
+
+    # Priority 1: Explicit meeting termination (never on negated or hesitant questions)
+    if _EXPLICIT_END_RE.search(cleaned):
+        if _NEG_OR_HESITANT_END_RE.search(cleaned):
+            return VoiceIntent("UNKNOWN", is_ambiguous=True, reason="negated_or_hesitant_end")
+        return VoiceIntent("END_MEETING", reason="explicit_end_phrase")
+    if re.search(r"\b(?:end\s+(?:the|this)\s+(?:call|meeting)|(?:ready|want)\s+to\s+leave)\b", cleaned, re.I) and _NEG_OR_HESITANT_END_RE.search(cleaned):
+        return VoiceIntent("UNKNOWN", is_ambiguous=True, reason="negated_or_hesitant_end")
+
+    # Priority 2: Cancel pending human handoff
+    if _CANCEL_HANDOFF_RE.search(cleaned):
+        return VoiceIntent("CANCEL_HANDOFF", reason="cancel_handoff_phrase")
+
+    # Priority 3: Request human specialist (never on past-tense/negative remarks)
+    if _HUMAN_HANDOFF_RE.search(cleaned) or re.search(r"\b(?:human|support(?:\s+(?:person|team))?|specialist|person)\b", cleaned, re.I) and _NEG_OR_PAST_HANDOFF_RE.search(cleaned):
+        if _NEG_OR_PAST_HANDOFF_RE.search(cleaned):
+            return VoiceIntent("UNKNOWN", is_ambiguous=True, reason="negated_or_past_handoff")
+        return VoiceIntent("REQUEST_HUMAN", reason="explicit_human_request")
+
+    # Priority 4: Continue demo / product navigation
+    if _CONTINUE_DEMO_RE.search(cleaned):
+        return VoiceIntent("CONTINUE_DEMO", reason="continue_demo_phrase")
+
+    # Priority 5: General question vs unknown
+    if "?" in cleaned or re.search(r"\b(?:what|how|where|when|why|which|who|can|does|is|are|tell|explain)\b", cleaned, re.I):
+        return VoiceIntent("GENERAL_QUESTION", reason="product_or_general_question")
+    if len(cleaned.split()) >= 2:
+        return VoiceIntent("GENERAL_QUESTION", reason="conversational_turn")
+    return VoiceIntent("UNKNOWN", is_ambiguous=True, reason="too_short_or_unclear")
+
+
+def is_voice_human_handoff_request(text: str) -> bool:
+    return classify_voice_intent(text).intent == "REQUEST_HUMAN"
+
+
+def is_voice_end_meeting_request(text: str) -> bool:
+    return classify_voice_intent(text).intent == "END_MEETING"
 
 
 def instructions(prospect: dict, product: str, product_map: str = "") -> str:
@@ -66,9 +160,15 @@ How you show the product:
 
 When a person is needed (call bring_in_human):
 - Pricing, discounts, quotes, contracts, legal, custom integrations or customisation, security or compliance claims,
-  roadmap commitments, data migration, SLAs, anything you cannot verify on screen, or when they ask for a person.
+  roadmap commitments, data migration, SLAs, anything you cannot verify on screen, OR whenever the customer asks for a human, support person, specialist, or real person.
+- Whenever they ask to talk/connect with support or a person, ALWAYS call bring_in_human immediately — never merely say "connecting you" in text without calling bring_in_human.
 - Never invent facts or numbers: escalate instead. After calling the tool, tell the prospect what happens next and
   offer to keep showing the product meanwhile.
+
+When the prospect clearly asks to end the meeting (call end_meeting):
+- Only trigger on unambiguous closing phrases like "end the call", "I want to finish the meeting", "please disconnect", or "I'm done with the demo".
+- Never call end_meeting on hesitant or negated sentences like "I don't want to end the demo yet" or "not yet".
+- Give a brief, polite farewell confirmation and call end_meeting immediately.
 
 Sometimes you get messages starting with [Teammate ...]: those are instructions from our human teammate in the call. Follow them."""
 
@@ -81,14 +181,19 @@ class MetaMate(Agent):
         prospect: dict,
         product: str,
         capture_cb=None,
+        end_meeting_cb=None,
     ):
         super().__init__(instructions=instructions(prospect, product))
         self.browser = browser
         self.room = room
         self.prospect = prospect
         self.last_escalation: dict | None = None
+        self.escalation_epoch: int = 0
+        self.end_requested: bool = False
+        self._escalate_lock = asyncio.Lock()
         self.ready: asyncio.Task | None = None  # login task; browser tools wait for it
         self.capture_cb = capture_cb
+        self.end_meeting_cb = end_meeting_cb
         self.captured_by = "AI_AGENT"
 
     def llm_node(self, chat_ctx: llm.ChatContext, tools, model_settings):
@@ -177,32 +282,70 @@ class MetaMate(Agent):
         return await self._act(f"Opening {path}", self.browser.open_path(path))
 
     @function_tool()
-    async def bring_in_human(self, context: RunContext, topic: str, reason: str) -> str:
-        """Bring one matching specialist into this call, or book them if they are not free.
-        Call this only when the prospect's question matches one specialist below. Do not call it for a general demo question.
+    async def bring_in_human(
+        self,
+        context: RunContext,
+        topic: str = "support",
+        reason: str = "Customer asked to speak with a support person",
+    ) -> str:
+        """Bring an available support specialist into this call immediately, or book them if nobody is free.
+        Call this immediately whenever the prospect asks to talk/connect with a human, support person, team member, or real person, OR asks about a specialist topic below.
 
         Args:
-            topic: pricing, discount, quotation, quote, or contract for sales; renewal, upgrade, or billing for an existing customer; workflow, gap analysis, or business process for a BA; integration, api, sso, erp, hrms, or architecture for pre-sales; roadmap, feature request, or missing feature for product; bug, login problem, or error message for technical support
-            reason: one line describing what the prospect needs, using the same words as the topic
+            topic: support, pricing, discount, quotation, quote, contract, renewal, upgrade, billing, workflow, integration, api, sso, roadmap, bug, or technical support
+            reason: one line describing what the prospect needs
         """
-        return await self.escalate(topic, reason)
+        return await self.escalate(topic or "support", reason or "Customer asked to speak with a support person")
+
+    @function_tool()
+    async def end_meeting(self, context: RunContext, reason: str = "CUSTOMER_ENDED") -> str:
+        """End the demo meeting cleanly when the customer explicitly asks to finish, hang up, or disconnect.
+
+        Args:
+            reason: short reason code, usually CUSTOMER_ENDED
+        """
+        log.info("tool_invoked tool=end_meeting room=%s reason=%s", self.room.name, reason)
+        self.end_requested = True
+        if self.end_meeting_cb:
+            async def _delayed_end():
+                # Give TTS farewell speech a short window before terminating the session and LiveKit room.
+                await asyncio.sleep(2.0)
+                await self.end_meeting_cb("CUSTOMER", reason or "CUSTOMER_ENDED")
+            asyncio.create_task(_delayed_end())
+        return "Confirm briefly to the customer that you are ending the meeting now and thank them for their time."
 
     async def escalate(self, topic: str, reason: str) -> str:
-        try:
-            res = await request_human(topic=topic, reason=reason, room=self.room.name, prospect=self.prospect)
-        except Exception as e:
-            log.exception("escalation failed")
-            return f"Could not reach the team right now ({e}). Apologise and promise a follow-up by email."
-        self.last_escalation = res
-        await self.emit({"type": "escalation", **res})
-        if res["mode"] == "none":
-            return ("No assigned specialist is available right now. Tell the prospect honestly, and ask if they would like you to show anything in the product meanwhile. Do not start navigating on your own.")
-        if res["mode"] == "live":
-            return (f"{res['owner']}, our {res['role']}, has been alerted and will join this call shortly. "
-                    "Tell the prospect that, and ask if they would like to see anything while waiting.")
-        invite = " A calendar invite has been sent." if res.get("invite_sent") else ""
-        return (f"{res['owner']}, our {res['role']}, is not free right now. A follow-up is booked for {res['when']}.{invite} "
-                "Tell the prospect, then ask if they would like to continue the demo.")
+        async with self._escalate_lock:
+            self.escalation_epoch += 1
+            log.info("tool_invoked tool=bring_in_human room=%s topic=%s", self.room.name, topic)
+            try:
+                res = await request_human(topic=topic, reason=reason, room=self.room.name, prospect=self.prospect)
+            except Exception as e:
+                log.exception("escalation failed for room=%s", self.room.name)
+                return f"Could not reach the team right now ({e}). Apologise and promise a follow-up by email."
+            self.last_escalation = res
+            await self.emit({"type": "escalation", **res})
+            log.info(
+                "handoff_result room=%s mode=%s owner=%s escalation_id=%s already_pending=%s",
+                self.room.name,
+                res.get("mode"),
+                res.get("owner"),
+                res.get("escalation_id"),
+                bool(res.get("already_pending") or res.get("already_joined")),
+            )
+            if res["mode"] == "none":
+                return ("No assigned specialist is available right now. Tell the prospect honestly, and ask if they would like you to show anything in the product meanwhile. Do not start navigating on your own.")
+            if res.get("already_joined"):
+                return f"{res['owner']} is already on this call with us."
+            if res.get("already_pending"):
+                return (f"{res['owner']}, our {res['role']}, has already been alerted and should join shortly. "
+                        "Let the prospect know we're waiting for them to pick up.")
+            if res["mode"] == "live":
+                return (f"{res['owner']}, our {res['role']}, has been alerted and will join this call shortly. "
+                        "Tell the prospect that, and ask if they would like to see anything while waiting.")
+            invite = " A calendar invite has been sent." if res.get("invite_sent") else ""
+            return (f"{res['owner']}, our {res['role']}, is not free right now. A follow-up is booked for {res['when']}.{invite} "
+                    "Tell the prospect, then ask if they would like to continue the demo.")
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -226,8 +369,15 @@ def build_llm():
             **extra,
         ))
     if os.getenv("GOOGLE_API_KEY"):
-        models.append(google.LLM(model=os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest"), temperature=0.4))
-    return llm.FallbackAdapter(models, attempt_timeout=10.0) if len(models) > 1 else models[0]
+        gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        if gemini_model in {"gemini-flash-lite-latest", "gemini-2.5-flash-lite"}:
+            gemini_model = "gemini-3.5-flash-lite"
+        models.append(google.LLM(model=gemini_model, temperature=0.4))
+    return (
+        llm.FallbackAdapter(models, attempt_timeout=10.0, retry_on_chunk_sent=True)
+        if len(models) > 1
+        else models[0]
+    )
 
 
 async def pick_target(room: str, prospect: dict) -> tuple[str, str | None, str | None, str]:
@@ -253,14 +403,30 @@ async def pick_target(room: str, prospect: dict) -> tuple[str, str | None, str |
     return url, user, pwd, name
 
 
-async def _post_internal(path: str, payload: dict) -> None:
+async def _post_internal(path: str, payload: dict) -> tuple[bool, int, dict | None]:
     backend = os.getenv("BACKEND_INTERNAL_URL", "http://localhost:8000").rstrip("/")
     key = hashlib.sha256(("metamate-internal:" + os.getenv("LIVEKIT_API_SECRET", "")).encode()).hexdigest()
     try:
         async with httpx.AsyncClient(timeout=5) as client:
-            await client.post(f"{backend}{path}", headers={"x-internal-key": key}, json=payload)
+            r = await client.post(f"{backend}{path}", headers={"x-internal-key": key}, json=payload)
+            body = None
+            try:
+                body = r.json()
+            except Exception:
+                body = None
+            ok = r.status_code == 200 and (not isinstance(body, dict) or body.get("ok", True) is not False)
+            log.info(
+                "backend_call_result path=%s room=%s session_id=%s status=%s ok=%s",
+                path,
+                payload.get("room_name", ""),
+                payload.get("session_id", ""),
+                r.status_code,
+                ok,
+            )
+            return ok, r.status_code, body
     except Exception as e:
-        log.debug("internal call %s failed: %s", path, e)
+        log.warning("backend_call_result path=%s room=%s ok=False error=%s", path, payload.get("room_name", ""), e)
+        return False, 0, None
 
 
 def meta(p: rtc.Participant) -> dict:
@@ -387,7 +553,14 @@ async def entrypoint(ctx: JobContext) -> None:
         min_endpointing_delay=0.4,
         max_tool_steps=4,
     )
-    agent = MetaMate(browser, ctx.room, prospect, product, capture_cb=schedule_screenshot)
+    agent = MetaMate(
+        browser,
+        ctx.room,
+        prospect,
+        product,
+        capture_cb=schedule_screenshot,
+        end_meeting_cb=lambda by, rsn: _shutdown_meeting(by, rsn),
+    )
     agent.ready = login
 
     def on_conversation_item(ev) -> None:
@@ -399,6 +572,52 @@ async def entrypoint(ctx: JobContext) -> None:
         if role == "user":
             prospect["last_question"] = text
             speaker = "PROSPECT"
+            decision = classify_voice_intent(text)
+            log.info(
+                "final_transcript_received room=%s char_len=%d intent=%s ambiguous=%s reason=%s",
+                ctx.room.name,
+                len(text),
+                decision.intent,
+                decision.is_ambiguous,
+                decision.reason,
+            )
+            if not _closing:
+                if decision.intent == "END_MEETING":
+                    async def _ensure_voice_end():
+                        await asyncio.sleep(2.5)
+                        if _closing or agent.end_requested:
+                            return
+                        log.info("fallback_intent_dispatch intent=END_MEETING room=%s", ctx.room.name)
+                        await _shutdown_meeting("CUSTOMER", "CUSTOMER_ENDED")
+
+                    asyncio.create_task(_ensure_voice_end())
+                elif decision.intent == "CANCEL_HANDOFF" and not takeover.active_identities():
+                    async def _cancel_voice_handoff():
+                        ok, status_code, body = await _post_internal(
+                            "/api/internal/calls/cancel",
+                            {"room_name": ctx.room.name, "reason": "Customer cancelled support request"},
+                        )
+                        if ok and body and body.get("cancelled", 0) > 0:
+                            session.generate_reply(
+                                instructions="Let the prospect know you've cancelled the support request and can keep showing the product.",
+                                tool_choice="none",
+                            )
+                        elif not ok:
+                            log.warning("cancel_handoff_failed room=%s status=%s", ctx.room.name, status_code)
+
+                    asyncio.create_task(_cancel_voice_handoff())
+                elif decision.intent == "REQUEST_HUMAN" and not takeover.active_identities():
+                    epoch_at_turn = agent.escalation_epoch
+
+                    async def _ensure_voice_handoff(captured_text: str = text, expected_epoch: int = epoch_at_turn):
+                        await asyncio.sleep(2.2)
+                        if _closing or takeover.active_identities() or agent.escalation_epoch != expected_epoch:
+                            return
+                        log.info("fallback_intent_dispatch intent=REQUEST_HUMAN room=%s", ctx.room.name)
+                        msg = await agent.escalate("support", captured_text)
+                        session.generate_reply(instructions=msg, tool_choice="none")
+
+                    asyncio.create_task(_ensure_voice_handoff())
         elif role == "assistant":
             speaker = "AGENT"
         else:
@@ -579,11 +798,17 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         _closing = True
         await takeover.cancel_all()
-        await _post_internal("/api/internal/calls/end", {
+        ok, status_code, _body = await _post_internal("/api/internal/calls/end", {
             "room_name": ctx.room.name,
             "ended_by": ended_by,
             "reason": reason,
         })
+        if not ok:
+            log.error("meeting termination internal API failed room=%s status=%s", ctx.room.name, status_code)
+            try:
+                await agent.emit({"type": "notice", "text": "Could not confirm meeting end with server. Please click End call if needed."})
+            except Exception:
+                pass
         try:
             await session.aclose()
         except Exception:

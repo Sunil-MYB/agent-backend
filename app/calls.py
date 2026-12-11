@@ -314,10 +314,15 @@ async def decline_call(user_id: str, escalation_id: str) -> dict:
 async def dispatch_next_for_room(room_name: str) -> str | None:
     if not room_name:
         return None
-    next_id = await asyncio.to_thread(support_portal.invite_next, room_name)
-    if next_id:
-        await dispatch_incoming_call(next_id)
-    return next_id
+    for _ in range(5):
+        next_id = await asyncio.to_thread(support_portal.invite_next, room_name)
+        if not next_id:
+            return None
+        payload = await dispatch_incoming_call(next_id)
+        if payload and payload.get("status") == "PENDING" and payload.get("teammate_id"):
+            return next_id
+        await asyncio.to_thread(support_portal.mark_escalation_failed, next_id, "Next candidate dispatch failed")
+    return None
 
 
 async def cancel_room_calls(room_name: str, reason: str = "Customer ended the meeting") -> list[dict]:
@@ -346,6 +351,8 @@ async def cleanup_livekit_room(room_name: str, ended_payload: dict | None = None
                             topic="metamate",
                         )
                     )
+                    # Allow connected clients time to receive meeting_ended and abort open data streams cleanly before room deletion.
+                    await asyncio.sleep(0.35)
                 except Exception as exc:
                     log.debug("could not broadcast meeting_ended data packet to %s: %s", room_name, exc)
             try:
@@ -431,6 +438,37 @@ async def notify_participant_event(
         await sio.emit(event_name, payload, room=user_room(uid))
 
 
+async def _fetch_livekit_presence(room_names: list[str]) -> dict[str, set[str] | None] | None:
+    if not room_names or not os.getenv("LIVEKIT_URL") or not os.getenv("LIVEKIT_API_KEY") or not os.getenv("LIVEKIT_API_SECRET"):
+        return None
+    presence: dict[str, set[str] | None] = {}
+    try:
+        async with api.LiveKitAPI() as lk:
+            for rname in room_names:
+                try:
+                    resp = await lk.room.list_participants(api.ListParticipantsRequest(room=rname))
+                    ids: set[str] = set()
+                    for p in getattr(resp, "participants", []) or []:
+                        raw_meta = getattr(p, "metadata", "") or ""
+                        try:
+                            parsed = json.loads(raw_meta) if raw_meta else {}
+                        except Exception:
+                            parsed = {}
+                        uid = str(parsed.get("user_id") or "")
+                        if uid:
+                            ids.add(uid)
+                        if getattr(p, "identity", None):
+                            ids.add(str(p.identity))
+                    presence[rname] = ids
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if "not_found" in msg or "not found" in msg or "404" in msg:
+                        presence[rname] = None
+        return presence
+    except Exception:
+        return None
+
+
 async def sweep_expired_calls() -> list[dict]:
     expired = await asyncio.to_thread(support_portal.expire_due_invitations)
     for item in expired:
@@ -447,6 +485,16 @@ async def sweep_expired_calls() -> list[dict]:
             )
         if item["room_name"]:
             await dispatch_next_for_room(item["room_name"])
+    try:
+        open_rooms = await asyncio.to_thread(support_portal.open_accepted_rooms)
+        presence = await _fetch_livekit_presence(open_rooms) if open_rooms else None
+        await asyncio.to_thread(
+            support_portal.reconcile_stale_reservations,
+            room_presence=presence,
+            heartbeats=dict(_heartbeats),
+        )
+    except Exception as exc:
+        log.debug("stale reservation sweep skipped: %s", exc)
     return expired
 
 

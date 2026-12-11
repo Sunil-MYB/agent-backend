@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 
 from . import db
 from .models import (
@@ -37,18 +38,68 @@ class SupportError(Exception):
         self.status = status
 
 
+def _effective_availability_info(s, user: User) -> dict:
+    """Compute backend-authoritative live availability including active reservations and calendar policy."""
+    now = datetime.now(timezone.utc)
+    terminal = {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}
+    in_active_call = s.scalar(
+        select(Escalation.id)
+        .join(DemoSession, Escalation.session_id == DemoSession.id)
+        .where(
+            Escalation.teammate_id == user.id,
+            Escalation.status == EscalationStatus.ACCEPTED,
+            Escalation.left_at.is_(None),
+            ~DemoSession.status.in_(terminal),
+        )
+    ) is not None
+    pending_calls = s.scalar(
+        select(func.count())
+        .select_from(Escalation)
+        .join(DemoSession, Escalation.session_id == DemoSession.id)
+        .where(
+            Escalation.teammate_id == user.id,
+            Escalation.status == EscalationStatus.PINGED,
+            ~DemoSession.status.in_(terminal),
+            or_(Escalation.expires_at.is_(None), Escalation.expires_at > now),
+        )
+    ) or 0
+    respect_calendar = os.getenv("LIVE_CALL_RESPECT_CALENDAR_BUSY", "false").strip().lower() in {"1", "true", "yes"}
+    calendar_busy = False
+    if respect_calendar and user.availability_status == Availability.AVAILABLE and not in_active_call:
+        try:
+            from . import gcal
+            if gcal.connected() and gcal.busy_blocks(now, now + timedelta(minutes=1)):
+                calendar_busy = True
+        except Exception:
+            calendar_busy = False
+
+    if user.account_status != RecordStatus.ACTIVE.value:
+        effective = "INACTIVE"
+    elif in_active_call or user.availability_status == Availability.BUSY:
+        effective = Availability.BUSY.value
+    elif pending_calls > 0 and user.availability_status == Availability.AVAILABLE:
+        effective = "RINGING"
+    elif calendar_busy:
+        effective = "CALENDAR_BUSY"
+    else:
+        effective = user.availability_status.value
+
+    return {
+        "effective_availability": effective,
+        "in_active_call": in_active_call,
+        "pending_calls": pending_calls,
+        "calendar_blocking_live_calls": respect_calendar,
+    }
+
+
 def dashboard(user_id: str) -> dict:
     init_and_seed()
     with db.session_scope() as s:
         _expire(s)
         user = _support(s, user_id)
         assigned = _active_assignments(s, user.id)
-        pending = s.scalar(
-            select(func.count()).select_from(Escalation).where(
-                Escalation.teammate_id == user.id,
-                Escalation.status == EscalationStatus.PINGED,
-            )
-        ) or 0
+        avail = _effective_availability_info(s, user)
+        pending = avail["pending_calls"]
         start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         today = s.scalar(
             select(func.count()).select_from(DemoSession).where(
@@ -63,7 +114,10 @@ def dashboard(user_id: str) -> dict:
             )
         ) or 0
         return {
-            "profile": _profile(user),
+            "profile": _profile(user, s),
+            "effective_availability": avail["effective_availability"],
+            "in_active_call": avail["in_active_call"],
+            "calendar_blocking_live_calls": avail["calendar_blocking_live_calls"],
             "total_assigned_products": len(assigned),
             "todays_meetings": today,
             "pending_requests": pending,
@@ -74,7 +128,8 @@ def dashboard(user_id: str) -> dict:
 def profile(user_id: str) -> dict:
     init_and_seed()
     with db.session_scope() as s:
-        return _profile(_support(s, user_id))
+        _expire(s)
+        return _profile(_support(s, user_id), s)
 
 
 def products(user_id: str) -> list[dict]:
@@ -92,7 +147,7 @@ def set_availability(user_id: str, status: str) -> dict:
         user = _support(s, user_id)
         user.availability_status = Availability(status)
         s.flush()
-        return _profile(user)
+        return _profile(user, s)
 
 
 def requests(user_id: str) -> list[dict]:
@@ -161,7 +216,7 @@ def get_invitation_for_user(user_id: str, escalation_id: str) -> dict:
         demo = s.get(DemoSession, esc.session_id)
         if demo is None:
             raise SupportError("Meeting not found", 404)
-        product = s.get(Product, demo.product_id)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
         person = s.get(User, uid)
         return _incoming_out(esc, demo, product, person)
 
@@ -201,12 +256,11 @@ def accept_invitation(user_id: str, escalation_id: str) -> dict:
                 select(Escalation.id).where(
                     Escalation.session_id == demo.id,
                     Escalation.status == EscalationStatus.ACCEPTED,
+                    Escalation.left_at.is_(None),
                     Escalation.id != esc.id,
                 )
             )
-            if other_accepted is not None or (
-                demo.assigned_teammate_id is not None and demo.assigned_teammate_id != uid
-            ):
+            if other_accepted is not None:
                 raise SupportError("Another support person has already joined this call", 409)
 
             user = s.get(User, uid)
@@ -219,7 +273,7 @@ def accept_invitation(user_id: str, escalation_id: str) -> dict:
             demo.assigned_teammate_id = uid
             demo.mode = SessionMode.AI_WITH_HUMAN
             demo.status = SessionStatus.ESCALATED
-            product = s.get(Product, demo.product_id)
+            product = s.get(Product, demo.product_id) if demo.product_id else None
             s.flush()
             return {
                 "invitation": _incoming_out(esc, demo, product, user),
@@ -248,10 +302,14 @@ def decline_invitation(user_id: str, escalation_id: str) -> tuple[dict, str]:
         if esc.status != EscalationStatus.PINGED:
             raise SupportError(f"This invitation is already {esc.status.value.lower()}", 409)
         demo = s.get(DemoSession, esc.session_id)
-        product = s.get(Product, demo.product_id) if demo else None
+        if demo:
+            demo = s.scalar(select(DemoSession).where(DemoSession.id == demo.id).with_for_update())
+        product = s.get(Product, demo.product_id) if demo and demo.product_id else None
         user = s.get(User, uid)
         esc.status = EscalationStatus.DECLINED
         esc.responded_at = now
+        if demo:
+            _restore_active_if_unaccepted(s, demo)
         s.flush()
         room = demo.room_name if demo else ""
         payload = _incoming_out(esc, demo, product, user) if demo else {"invitation_id": str(esc.id), "status": "DECLINED"}
@@ -259,13 +317,14 @@ def decline_invitation(user_id: str, escalation_id: str) -> tuple[dict, str]:
 
 
 def expire_due_invitations() -> list[dict]:
-    """Expire overdue PINGED invitations in PostgreSQL and return details for socket/cascade dispatch."""
+    """Expire overdue PINGED invitations in PostgreSQL, restore ACTIVE meetings, and return expired items."""
     if not db.enabled():
         return []
     init_and_seed()
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=timeout_seconds())
     expired: list[dict] = []
+    touched_sessions: set[uuid.UUID] = set()
     with db.session_scope() as s:
         rows = s.scalars(
             select(Escalation)
@@ -281,24 +340,29 @@ def expire_due_invitations() -> list[dict]:
         for row in rows:
             row.status = EscalationStatus.EXPIRED
             row.responded_at = now
+            touched_sessions.add(row.session_id)
             demo = s.get(DemoSession, row.session_id)
             expired.append({
                 "invitation_id": str(row.id),
                 "user_id": str(row.teammate_id) if row.teammate_id else "",
                 "room_name": demo.room_name if demo else "",
             })
+        for sid in touched_sessions:
+            demo = s.scalar(select(DemoSession).where(DemoSession.id == sid).with_for_update())
+            if demo:
+                _restore_active_if_unaccepted(s, demo)
     return expired
 
 
 def cancel_pending_invitations(room: str, reason: str = "Customer ended the meeting") -> list[dict]:
-    """Cancel all pending invitations for a room when customer disconnects or AI cancels."""
+    """Cancel all pending invitations for a room and restore ACTIVE if meeting did not end."""
     if not db.enabled() or not room:
         return []
     init_and_seed()
     now = datetime.now(timezone.utc)
     cancelled: list[dict] = []
     with db.session_scope() as s:
-        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
         if demo is None:
             return []
         rows = s.scalars(
@@ -316,7 +380,34 @@ def cancel_pending_invitations(room: str, reason: str = "Customer ended the meet
                 "reason": reason,
                 "status": "CANCELLED",
             })
+        _restore_active_if_unaccepted(s, demo)
     return cancelled
+
+
+def mark_escalation_failed(escalation_id: str, reason: str = "Incoming call dispatch failed") -> dict | None:
+    """Mark a PINGED escalation FAILED if notification dispatch fails, releasing reservation."""
+    if not db.enabled() or not escalation_id:
+        return None
+    try:
+        eid = _uuid(escalation_id)
+    except SupportError:
+        return None
+    now = datetime.now(timezone.utc)
+    with db.session_scope() as s:
+        esc = s.scalar(select(Escalation).where(Escalation.id == eid).with_for_update())
+        if esc is None or esc.status != EscalationStatus.PINGED:
+            return None
+        esc.status = EscalationStatus.FAILED
+        esc.responded_at = now
+        demo = s.scalar(select(DemoSession).where(DemoSession.id == esc.session_id).with_for_update())
+        if demo:
+            _restore_active_if_unaccepted(s, demo)
+        return {
+            "invitation_id": str(esc.id),
+            "user_id": str(esc.teammate_id) if esc.teammate_id else "",
+            "room_name": demo.room_name if demo else "",
+            "reason": reason,
+        }
 
 
 def accept(user_id: str, escalation_id: str) -> dict:
@@ -345,7 +436,7 @@ def room_meeting_status(user_id: str, room_name: str) -> dict:
             allowed = s.scalar(
                 select(Escalation.id).where(Escalation.session_id == demo.id, Escalation.teammate_id == uid)
             ) is not None
-        if not allowed:
+        if not allowed and demo.product_id:
             allowed = s.scalar(
                 select(ProductSupportAssignment.id).where(
                     ProductSupportAssignment.product_id == demo.product_id,
@@ -408,12 +499,59 @@ def transcript(user_id: str, meeting_id: str) -> dict:
         }
 
 
-def handoff_owner(room: str):
-    """Pick an available support person assigned to this call's product.
+def _candidate_score(person: User, topic: str, reason: str) -> int:
+    text = f"{topic} {reason}".lower()
+    if not text.strip():
+        return 0
+    tokens = [part.strip().lower() for part in (person.specialty or "").split(",") if part.strip()]
+    if person.department:
+        tokens.append(person.department.strip().lower())
+    return sum(1 for tok in dict.fromkeys(tokens) if tok and tok in text)
 
-    Returns fallback when the product has no support assignments, none when
-    people are assigned but nobody is free, or the chosen user id and profile.
-    """
+
+def _select_candidates(s, demo: DemoSession, topic: str, reason: str) -> tuple[str, list[User]]:
+    """Return ('assigned'|'fallback', locked User rows ordered by priority)."""
+    assignments: list[ProductSupportAssignment] = []
+    if demo.product_id:
+        prod = s.get(Product, demo.product_id)
+        if prod and prod.status == RecordStatus.ACTIVE.value:
+            assignments = _active_assignments_for_product(s, demo.product_id)
+
+    if assignments:
+        cand_ids = sorted({row.support_person_id for row in assignments}, key=str)
+        people = list(
+            s.scalars(select(User).where(User.id.in_(cand_ids)).order_by(User.id).with_for_update()).all()
+        )
+        # Preserve assignment order as tie-breaker, boosted by topic match when present.
+        order_map = {row.support_person_id: idx for idx, row in enumerate(assignments)}
+        people.sort(key=lambda u: (-_candidate_score(u, topic, reason), order_map.get(u.id, 9999)))
+        return "assigned", people
+
+    # Fallback: include BOTH SUPPORT_PERSON and TEAMMATE; topic keywords prioritize without excluding.
+    fallback_people = list(
+        s.scalars(
+            select(User)
+            .where(
+                User.role.in_([UserRole.SUPPORT_PERSON, UserRole.TEAMMATE]),
+                User.account_status == RecordStatus.ACTIVE.value,
+                User.availability_status == Availability.AVAILABLE,
+            )
+            .order_by(User.id)
+            .with_for_update()
+        ).all()
+    )
+    fallback_people.sort(
+        key=lambda u: (
+            -_candidate_score(u, topic, reason),
+            0 if u.role == UserRole.SUPPORT_PERSON else 1,
+            u.full_name.lower(),
+        )
+    )
+    return "fallback", fallback_people
+
+
+def handoff_owner(room: str, topic: str = "", reason: str = ""):
+    """Inspect eligible available support person for this call without reserving yet."""
     if not db.enabled():
         return "fallback", None
     init_and_seed()
@@ -422,45 +560,159 @@ def handoff_owner(room: str):
         demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
         if demo is None:
             return "fallback", None
-        assignments = _active_assignments_for_product(s, demo.product_id)
-        if not assignments:
+        kind, candidates = _select_candidates(s, demo, topic, reason)
+        if not candidates and kind == "assigned":
             return "fallback", None
+        if not candidates:
+            return "none", None
         busy = _reserved_ids(s)
-        already = {
-            row.teammate_id
-            for row in s.scalars(select(Escalation).where(Escalation.session_id == demo.id)).all()
-            if row.teammate_id and row.status != EscalationStatus.PINGED
-        }
-        chosen = None
-        for row in assignments:
-            person = s.get(User, row.support_person_id)
-            if person is None or person.id in busy or person.id in already:
+        already = _excluded_for_session(s, demo.id)
+        for person in candidates:
+            if person.id in busy or person.id in already:
                 continue
             if person.account_status != RecordStatus.ACTIVE.value:
                 continue
             if person.availability_status != Availability.AVAILABLE:
                 continue
-            chosen = person
-            break
-        if chosen is None:
-            return "none", None
-        s.expunge(chosen)
-        return "owner", chosen
+            s.expunge(person)
+            return "owner", person
+        return "none", None
+
+
+def handoff_and_reserve(
+    room: str,
+    *,
+    reason: str,
+    question: str = "",
+    topic: str = "",
+    timeout_seconds_override: int | None = None,
+    cascade: bool = False,
+    exclude_user_ids: set[uuid.UUID] | None = None,
+) -> tuple[str, dict | None, str | None]:
+    """Atomically select an eligible support person and create their PINGED reservation in one transaction."""
+    if not db.enabled():
+        return "fallback", None, None
+    init_and_seed()
+    timeout = (
+        timeout_seconds_override
+        if timeout_seconds_override is not None
+        else timeout_seconds()
+    )
+    now = datetime.now(timezone.utc)
+    terminal = {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}
+
+    with db.session_scope() as s:
+        _expire(s)
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
+        if demo is None or demo.status in terminal:
+            return "ended", None, None
+
+        existing_pinged = s.scalar(
+            select(Escalation)
+            .where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.PINGED,
+                or_(Escalation.expires_at.is_(None), Escalation.expires_at > now),
+            )
+            .order_by(Escalation.pinged_at.desc())
+        )
+        if existing_pinged is not None:
+            existing_user = s.get(User, existing_pinged.teammate_id) if existing_pinged.teammate_id else None
+            return (
+                "already_pending",
+                {
+                    "user_id": str(existing_user.id) if existing_user else "",
+                    "name": existing_user.full_name if existing_user else "Support",
+                    "email": existing_user.email if existing_user else "",
+                    "role": (existing_user.department or existing_user.role.value) if existing_user else "Support",
+                },
+                str(existing_pinged.id),
+            )
+
+        existing_joined = s.scalar(
+            select(Escalation)
+            .where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+            )
+            .order_by(Escalation.joined_at.desc())
+        )
+        if existing_joined is not None:
+            existing_user = s.get(User, existing_joined.teammate_id) if existing_joined.teammate_id else None
+            return (
+                "already_joined",
+                {
+                    "user_id": str(existing_user.id) if existing_user else "",
+                    "name": existing_user.full_name if existing_user else "Support",
+                    "email": existing_user.email if existing_user else "",
+                    "role": (existing_user.department or existing_user.role.value) if existing_user else "Support",
+                },
+                str(existing_joined.id),
+            )
+
+        _, candidates = _select_candidates(s, demo, topic, reason)
+        if not candidates:
+            return "none", None, None
+
+        busy = _reserved_ids(s)
+        already = _excluded_for_session(s, demo.id, cascade=cascade)
+        if exclude_user_ids:
+            already |= set(exclude_user_ids)
+        if not cascade:
+            prior_rejects = _prior_rejection_counts(s, demo.id)
+            candidates.sort(key=lambda u: prior_rejects.get(u.id, 0))
+
+        for person in candidates:
+            if person.id in busy or person.id in already:
+                continue
+            if person.account_status != RecordStatus.ACTIVE.value:
+                continue
+            if person.availability_status != Availability.AVAILABLE:
+                continue
+
+            esc = Escalation(
+                session_id=demo.id,
+                teammate_id=person.id,
+                trigger_reason=reason,
+                prospect_question=question or reason,
+                status=EscalationStatus.PINGED,
+                pinged_at=now,
+                expires_at=now + timedelta(seconds=timeout),
+            )
+            demo.status = SessionStatus.ESCALATED
+            try:
+                with s.begin_nested():
+                    s.add(esc)
+                    s.flush()
+            except IntegrityError:
+                # Concurrent transaction reserved this person between select and insert; try next candidate.
+                continue
+
+            person_out = {
+                "user_id": str(person.id),
+                "name": person.full_name,
+                "email": person.email,
+                "role": person.department or person.role.value,
+            }
+            return "owner", person_out, str(esc.id)
+
+        _restore_active_if_unaccepted(s, demo)
+        return "none", None, None
 
 
 def invite_next(room: str) -> str | None:
-    """After a decline or expiry, invite the next free support person on the product."""
-    kind, person = handoff_owner(room)
-    if kind != "owner" or person is None:
-        return None
-    from .store import record_escalation
-    return record_escalation(
+    """After decline, expiry, or dispatch failure, atomically reserve the next free eligible support person."""
+    kind, _person, escalation_id = handoff_and_reserve(
         room,
-        str(person.id),
-        "Previous specialist was unavailable",
-        "",
-        timeout_seconds=timeout_seconds(),
+        reason="Previous specialist was unavailable",
+        question="",
+        topic="",
+        cascade=True,
     )
+    if kind != "owner":
+        return None
+    return escalation_id
 
 
 def _active_assignments(s, user_id: uuid.UUID) -> list[ProductSupportAssignment]:
@@ -485,19 +737,166 @@ def _active_assignments_for_product(s, product_id: uuid.UUID) -> list[ProductSup
     ).all())
 
 
-def _reserved_ids(s) -> set[uuid.UUID]:
-    reserved: set[uuid.UUID] = set()
-    pinged = s.scalars(select(Escalation).where(Escalation.status == EscalationStatus.PINGED)).all()
-    for row in pinged:
+def _excluded_for_session(s, session_id: uuid.UUID, *, cascade: bool = False) -> set[uuid.UUID]:
+    """Prevent duplicate active invitations; skip recent declines/timeouts only during an active cascade."""
+    cascade_statuses = {
+        EscalationStatus.DECLINED,
+        EscalationStatus.EXPIRED,
+        EscalationStatus.TIMEOUT,
+        EscalationStatus.FAILED,
+    }
+    excluded: set[uuid.UUID] = set()
+    for row in s.scalars(select(Escalation).where(Escalation.session_id == session_id)).all():
+        if not row.teammate_id:
+            continue
+        if row.status == EscalationStatus.PINGED or (
+            row.status == EscalationStatus.ACCEPTED and row.left_at is None
+        ):
+            excluded.add(row.teammate_id)
+        elif cascade and row.status in cascade_statuses:
+            excluded.add(row.teammate_id)
+    return excluded
+
+
+def _prior_rejection_counts(s, session_id: uuid.UUID) -> dict[uuid.UUID, int]:
+    """Deprioritize candidates who previously declined/expired earlier in the meeting without permanently blocking them."""
+    counts: dict[uuid.UUID, int] = {}
+    for row in s.scalars(
+        select(Escalation).where(
+            Escalation.session_id == session_id,
+            Escalation.status.in_([
+                EscalationStatus.DECLINED,
+                EscalationStatus.EXPIRED,
+                EscalationStatus.TIMEOUT,
+                EscalationStatus.FAILED,
+            ]),
+        )
+    ).all():
         if row.teammate_id:
-            reserved.add(row.teammate_id)
-    active = s.scalars(
-        select(DemoSession).where(DemoSession.status.in_([SessionStatus.ACTIVE, SessionStatus.ESCALATED]))
+            counts[row.teammate_id] = counts.get(row.teammate_id, 0) + 1
+    return counts
+
+
+def _restore_active_if_unaccepted(s, demo: DemoSession) -> None:
+    if demo.status != SessionStatus.ESCALATED:
+        return
+    still_busy = s.scalar(
+        select(Escalation.id).where(
+            Escalation.session_id == demo.id,
+            or_(
+                Escalation.status == EscalationStatus.PINGED,
+                (Escalation.status == EscalationStatus.ACCEPTED) & (Escalation.left_at.is_(None)),
+            ),
+        )
+    )
+    if still_busy is None:
+        demo.status = SessionStatus.ACTIVE
+
+
+def _reserved_ids(s) -> set[uuid.UUID]:
+    """Only genuinely active reservations (pending PINGED calls and ACCEPTED participants who have not left)."""
+    reserved: set[uuid.UUID] = set()
+    now = datetime.now(timezone.utc)
+    terminal = {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}
+
+    pinged_rows = s.execute(
+        select(Escalation.teammate_id)
+        .join(DemoSession, Escalation.session_id == DemoSession.id)
+        .where(
+            Escalation.status == EscalationStatus.PINGED,
+            Escalation.teammate_id.is_not(None),
+            ~DemoSession.status.in_(terminal),
+            or_(Escalation.expires_at.is_(None), Escalation.expires_at > now),
+        )
     ).all()
-    for row in active:
-        if row.assigned_teammate_id:
-            reserved.add(row.assigned_teammate_id)
+    for (uid,) in pinged_rows:
+        if uid:
+            reserved.add(uid)
+
+    active_rows = s.execute(
+        select(Escalation.teammate_id)
+        .join(DemoSession, Escalation.session_id == DemoSession.id)
+        .where(
+            Escalation.status == EscalationStatus.ACCEPTED,
+            Escalation.left_at.is_(None),
+            Escalation.teammate_id.is_not(None),
+            DemoSession.status.in_([SessionStatus.ACTIVE, SessionStatus.ESCALATED]),
+        )
+    ).all()
+    for (uid,) in active_rows:
+        if uid:
+            reserved.add(uid)
+
     return reserved
+
+
+def open_accepted_rooms() -> list[str]:
+    if not db.enabled():
+        return []
+    with db.session_scope() as s:
+        rows = s.execute(
+            select(DemoSession.room_name)
+            .join(Escalation, Escalation.session_id == DemoSession.id)
+            .where(
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+            )
+            .distinct()
+        ).all()
+        return [r[0] for r in rows if r[0]]
+
+
+def reconcile_stale_reservations(
+    *,
+    room_presence: dict[str, set[str] | None] | None = None,
+    heartbeats: dict[str, float] | None = None,
+    stale_seconds: float | None = None,
+) -> int:
+    """Reconcile orphan ACCEPTED/PINGED reservations from crashed/absent rooms without killing active long calls."""
+    if not db.enabled():
+        return 0
+    init_and_seed()
+    now = datetime.now(timezone.utc)
+    now_ts = now.timestamp()
+    stale_threshold = stale_seconds if stale_seconds is not None else max(
+        60.0, float(os.getenv("STALE_RESERVATION_SECONDS", "120"))
+    )
+    terminal = {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}
+    released = 0
+
+    with db.session_scope() as s:
+        _expire(s)
+        open_accepted = s.scalars(
+            select(Escalation).where(
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+            ).with_for_update()
+        ).all()
+        for esc in open_accepted:
+            demo = s.scalar(select(DemoSession).where(DemoSession.id == esc.session_id).with_for_update())
+            if demo is None or demo.status in terminal:
+                esc.left_at = (demo.ended_at if demo and demo.ended_at else now)
+                released += 1
+                continue
+
+            # If caller supplied authoritative LiveKit room presence (`None` means room deleted/missing):
+            if room_presence is not None and demo.room_name in room_presence:
+                present_ids = room_presence[demo.room_name]
+                uid_str = str(esc.teammate_id) if esc.teammate_id else ""
+                last_hb = (heartbeats or {}).get(uid_str)
+                hb_stale = (last_hb is None) or ((now_ts - last_hb) > stale_threshold)
+                if present_ids is None:
+                    # Room confirmed deleted/absent in LiveKit
+                    if (now - (esc.joined_at or esc.pinged_at)).total_seconds() > stale_threshold:
+                        esc.left_at = now
+                        _restore_active_if_unaccepted(s, demo)
+                        released += 1
+                elif uid_str and uid_str not in present_ids and hb_stale:
+                    if (now - (esc.joined_at or esc.pinged_at)).total_seconds() > stale_threshold:
+                        esc.left_at = now
+                        _restore_active_if_unaccepted(s, demo)
+                        released += 1
+    return released
 
 
 def _expire(s) -> None:
@@ -512,9 +911,15 @@ def _expire(s) -> None:
             ),
         )
     ).all()
+    touched: set[uuid.UUID] = set()
     for row in rows:
         row.status = EscalationStatus.EXPIRED
         row.responded_at = now
+        touched.add(row.session_id)
+    for sid in touched:
+        demo = s.scalar(select(DemoSession).where(DemoSession.id == sid).with_for_update())
+        if demo:
+            _restore_active_if_unaccepted(s, demo)
 
 
 def _support(s, user_id: str) -> User:
@@ -576,7 +981,7 @@ def _assignment_out(s, row: ProductSupportAssignment) -> dict:
 
 
 def _meeting_out(s, row: DemoSession) -> dict:
-    product = s.get(Product, row.product_id)
+    product = s.get(Product, row.product_id) if row.product_id else None
     return {
         "id": str(row.id),
         "room_name": row.room_name,
@@ -588,9 +993,16 @@ def _meeting_out(s, row: DemoSession) -> dict:
     }
 
 
-def _profile(user: User) -> dict:
+def _profile(user: User, s=None) -> dict:
     data = public_user(user)
     data["initials"] = "".join(part[:1] for part in user.full_name.split()[:2]).upper() or "S"
+    if s is not None and user.role == UserRole.SUPPORT_PERSON:
+        avail = _effective_availability_info(s, user)
+        data.update(avail)
+    else:
+        data.setdefault("effective_availability", user.availability_status.value)
+        data.setdefault("in_active_call", False)
+        data.setdefault("calendar_blocking_live_calls", False)
     return data
 
 

@@ -21,6 +21,7 @@ from . import calls, feedback, reports, screenshots, store, support_portal
 from .models import UserRole
 from .routes import _user, router
 from .support_routes import router as support_router
+from .scheduling_routes import router as scheduling_router
 from .teammate_routes import router as teammate_router
 
 from .explore import is_public_http_url
@@ -52,6 +53,7 @@ app.add_middleware(
 app.include_router(router)
 app.include_router(admin_router)
 app.include_router(support_router)
+app.include_router(scheduling_router)
 app.include_router(teammate_router)
 app.mount("/socket.io", calls.socket_app)
 

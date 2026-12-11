@@ -681,10 +681,15 @@ def start_sweeper() -> None:
         return
 
     async def _loop():
+        tick = 0
         while True:
             try:
                 await asyncio.sleep(2)
                 await sweep_expired_calls()
+                tick += 1
+                if tick % 7 == 0:
+                    from . import scheduling
+                    await asyncio.to_thread(scheduling.process_due_reminders_and_noshows)
             except asyncio.CancelledError:
                 return
             except Exception:

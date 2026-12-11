@@ -71,6 +71,23 @@ class ReportStatus(str, enum.Enum):
     FAILED = "FAILED"
 
 
+class BookingStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    CONFIRMED = "CONFIRMED"
+    CANCELLED = "CANCELLED"
+    RESCHEDULED = "RESCHEDULED"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    NO_SHOW = "NO_SHOW"
+    FAILED = "FAILED"
+
+
+class EmailDeliveryStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    SENT = "SENT"
+    FAILED = "FAILED"
+
+
 def _uuid() -> uuid.UUID:
     return uuid.uuid4()
 
@@ -294,6 +311,95 @@ class MeetingFeedback(Base):
     support_participated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     skipped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SchedulingConfig(Base):
+    __tablename__ = "scheduling_configs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    config_key: Mapped[str] = mapped_column(String(64), unique=True, default="default", server_default="default")
+    working_days: Mapped[list] = mapped_column(JSONB, default=lambda: [0, 1, 2, 3, 4])
+    work_start_time: Mapped[str] = mapped_column(String(8), default="09:00", server_default="09:00")
+    work_end_time: Mapped[str] = mapped_column(String(8), default="18:00", server_default="18:00")
+    timezone: Mapped[str] = mapped_column(String(80), default="UTC", server_default="UTC")
+    demo_duration_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
+    buffer_minutes: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
+    min_advance_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
+    max_advance_days: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
+    max_concurrent_demos: Mapped[int] = mapped_column(Integer, default=2, server_default="2")
+    early_join_minutes: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
+    late_join_grace_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
+    holidays: Mapped[list] = mapped_column(JSONB, default=list)
+    reminder_24h_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    reminder_10m_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SchedulingBlock(Base):
+    __tablename__ = "scheduling_blocks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(255), default="Blocked period", server_default="Blocked period")
+    block_date: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_all_day: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DemoBooking(Base):
+    __tablename__ = "demo_bookings"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    booking_ref: Mapped[str] = mapped_column(String(24), unique=True, index=True)
+    customer_name: Mapped[str] = mapped_column(String(255))
+    customer_email: Mapped[str] = mapped_column(String(255), index=True)
+    company_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    phone_number: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    requirements: Mapped[str | None] = mapped_column(Text, nullable=True)
+    product_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), nullable=True)
+    custom_product_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    product_name_snapshot: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    scheduled_start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    scheduled_end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    customer_timezone: Mapped[str] = mapped_column(String(80), default="UTC", server_default="UTC")
+    duration_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
+    status: Mapped[BookingStatus] = mapped_column(
+        Enum(BookingStatus, name="booking_status"), default=BookingStatus.CONFIRMED, index=True
+    )
+    access_token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    reminder_24h_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reminder_10m_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    access_token_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    access_token_revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    email_status: Mapped[EmailDeliveryStatus] = mapped_column(
+        Enum(EmailDeliveryStatus, name="email_delivery_status"), default=EmailDeliveryStatus.PENDING
+    )
+    email_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    email_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    email_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    reminder_24h_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reminder_10m_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reminder_last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    demo_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("demo_sessions.id"), nullable=True, unique=True
+    )
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rescheduled_from_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("demo_bookings.id"), nullable=True
+    )
+    reschedule_history: Mapped[list] = mapped_column(JSONB, default=list)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

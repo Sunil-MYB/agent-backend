@@ -12,6 +12,7 @@ MIGRATION_REPORTS = Path(__file__).resolve().parent.parent / "migrations" / "004
 MIGRATION_FEEDBACK = Path(__file__).resolve().parent.parent / "migrations" / "005_meeting_feedback.sql"
 MIGRATION_RESERVATIONS = Path(__file__).resolve().parent.parent / "migrations" / "006_handoff_reservations.sql"
 MIGRATION_MULTI_SPECIALIST = Path(__file__).resolve().parent.parent / "migrations" / "007_multi_specialist.sql"
+MIGRATION_SCHEDULING = Path(__file__).resolve().parent.parent / "migrations" / "008_demo_scheduling.sql"
 
 
 def apply_admin_migration() -> None:
@@ -27,6 +28,16 @@ def apply_admin_migration() -> None:
         has_report_status = conn.execute(text("SELECT 1 FROM pg_type WHERE typname = 'report_status'")).first()
         if has_report_status is None:
             conn.execute(text("CREATE TYPE report_status AS ENUM ('PENDING', 'GENERATING', 'COMPLETED', 'FAILED')"))
+        has_booking_status = conn.execute(text("SELECT 1 FROM pg_type WHERE typname = 'booking_status'")).first()
+        if has_booking_status is None:
+            conn.execute(text(
+                "CREATE TYPE booking_status AS ENUM ('PENDING', 'CONFIRMED', 'CANCELLED', 'RESCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'NO_SHOW', 'FAILED')"
+            ))
+        has_email_status = conn.execute(text("SELECT 1 FROM pg_type WHERE typname = 'email_delivery_status'")).first()
+        if has_email_status is None:
+            conn.execute(text(
+                "CREATE TYPE email_delivery_status AS ENUM ('PENDING', 'SENT', 'FAILED')"
+            ))
 
     statements = _statements(MIGRATION.read_text(encoding="utf-8"))
     if MIGRATION_CALLS.exists():
@@ -41,6 +52,8 @@ def apply_admin_migration() -> None:
         statements += _statements(MIGRATION_RESERVATIONS.read_text(encoding="utf-8"))
     if MIGRATION_MULTI_SPECIALIST.exists():
         statements += _statements(MIGRATION_MULTI_SPECIALIST.read_text(encoding="utf-8"))
+    if MIGRATION_SCHEDULING.exists():
+        statements += _statements(MIGRATION_SCHEDULING.read_text(encoding="utf-8"))
     with eng.begin() as conn:
         for statement in statements:
             conn.execute(text(statement))

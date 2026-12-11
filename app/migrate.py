@@ -11,6 +11,7 @@ MIGRATION_MEETING = Path(__file__).resolve().parent.parent / "migrations" / "003
 MIGRATION_REPORTS = Path(__file__).resolve().parent.parent / "migrations" / "004_meeting_reports.sql"
 MIGRATION_FEEDBACK = Path(__file__).resolve().parent.parent / "migrations" / "005_meeting_feedback.sql"
 MIGRATION_RESERVATIONS = Path(__file__).resolve().parent.parent / "migrations" / "006_handoff_reservations.sql"
+MIGRATION_MULTI_SPECIALIST = Path(__file__).resolve().parent.parent / "migrations" / "007_multi_specialist.sql"
 
 
 def apply_admin_migration() -> None:
@@ -38,6 +39,8 @@ def apply_admin_migration() -> None:
         statements += _statements(MIGRATION_FEEDBACK.read_text(encoding="utf-8"))
     if MIGRATION_RESERVATIONS.exists():
         statements += _statements(MIGRATION_RESERVATIONS.read_text(encoding="utf-8"))
+    if MIGRATION_MULTI_SPECIALIST.exists():
+        statements += _statements(MIGRATION_MULTI_SPECIALIST.read_text(encoding="utf-8"))
     with eng.begin() as conn:
         for statement in statements:
             conn.execute(text(statement))
@@ -54,6 +57,20 @@ def apply_admin_migration() -> None:
         if dup_pinged is None:
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_escalations_one_pinged_per_user ON escalations (teammate_id) WHERE status = 'PINGED' AND teammate_id IS NOT NULL"
+            ))
+        dup_session_active = conn.execute(
+            text(
+                "SELECT session_id, teammate_id FROM escalations "
+                "WHERE (status = 'PINGED' OR (status = 'ACCEPTED' AND left_at IS NULL)) "
+                "AND teammate_id IS NOT NULL "
+                "GROUP BY session_id, teammate_id HAVING count(*) > 1"
+            )
+        ).first()
+        if dup_session_active is None:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_escalations_active_session_user "
+                "ON escalations (session_id, teammate_id) "
+                "WHERE (status = 'PINGED' OR (status = 'ACCEPTED' AND left_at IS NULL)) AND teammate_id IS NOT NULL"
             ))
     eng.dispose()
 

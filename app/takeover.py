@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from typing import Awaitable, Callable
 
@@ -17,7 +18,7 @@ class SupportTakeoverCoordinator:
         room_name: str,
         grace_seconds: float = 10.0,
         notify_left_fn: Callable[[str, str], Awaitable[None]],
-        mark_left_db_fn: Callable[[str], Awaitable[bool]],
+        mark_left_db_fn: Callable[..., Awaitable[bool]],
         is_meeting_active_fn: Callable[[], Awaitable[bool]],
         resume_media_fn: Callable[[], Awaitable[None]],
         get_context_fn: Callable[[], Awaitable[str]],
@@ -151,13 +152,25 @@ class SupportTakeoverCoordinator:
         except Exception as exc:
             log.debug("participant left webhook failed for %s: %s", identity, exc)
 
-        active_ok = await self._mark_left_db(name)
+        try:
+            sig = inspect.signature(self._mark_left_db)
+            positional = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if has_varargs or len(positional) >= 2:
+                active_ok = await self._mark_left_db(name, user_id)
+            else:
+                active_ok = await self._mark_left_db(name)
+        except (TypeError, ValueError):
+            active_ok = await self._mark_left_db(name)
         if not active_ok or self.cancelled:
             log.info("skipping AI takeover in %s because meeting already ended", self.room_name)
             return
 
         async with self._lock:
-            if self.cancelled or self.active_teammates:
+            if self.cancelled or self.active_teammates or self.pending_tasks:
                 return
 
         try:

@@ -32,6 +32,36 @@ def timeout_seconds() -> int:
         return 60
 
 
+def max_meeting_participants() -> int:
+    try:
+        return max(3, int(os.getenv("MAX_MEETING_PARTICIPANTS", "6")))
+    except ValueError:
+        return 6
+
+
+def max_specialists_per_meeting() -> int:
+    raw = os.getenv("MAX_SPECIALISTS_PER_MEETING", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, max_meeting_participants() - 2)
+
+
+def _allow_general_support_escalation() -> bool:
+    return os.getenv("ALLOW_GENERAL_SUPPORT_ESCALATION", "false").strip().lower() in {"1", "true", "yes"}
+
+
+def _require_product_assignment() -> bool:
+    return os.getenv("REQUIRE_PRODUCT_ASSIGNMENT", "false").strip().lower() in {"1", "true", "yes"}
+
+
+def _general_support_departments() -> set[str]:
+    raw = os.getenv("GENERAL_SUPPORT_DEPARTMENTS", "")
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
 class SupportError(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
@@ -174,9 +204,10 @@ def incoming_call_payload(escalation_id: str) -> dict | None:
         demo = s.get(DemoSession, esc.session_id)
         if demo is None:
             return None
-        product = s.get(Product, demo.product_id)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
         person = s.get(User, esc.teammate_id) if esc.teammate_id else None
-        return _incoming_out(esc, demo, product, person)
+        inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
+        return _incoming_out(esc, demo, product, person, inviter)
 
 
 def active_incoming_call_for_user(user_id: str) -> dict | None:
@@ -199,9 +230,10 @@ def active_incoming_call_for_user(user_id: str) -> dict | None:
         demo = s.get(DemoSession, esc.session_id)
         if demo is None or demo.status in {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}:
             return None
-        product = s.get(Product, demo.product_id)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
         person = s.get(User, esc.teammate_id) if esc.teammate_id else None
-        return _incoming_out(esc, demo, product, person)
+        inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
+        return _incoming_out(esc, demo, product, person, inviter)
 
 
 def get_invitation_for_user(user_id: str, escalation_id: str) -> dict:
@@ -218,19 +250,18 @@ def get_invitation_for_user(user_id: str, escalation_id: str) -> dict:
             raise SupportError("Meeting not found", 404)
         product = s.get(Product, demo.product_id) if demo.product_id else None
         person = s.get(User, uid)
-        return _incoming_out(esc, demo, product, person)
+        inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
+        return _incoming_out(esc, demo, product, person, inviter)
 
 
 def accept_invitation(user_id: str, escalation_id: str) -> dict:
-    """Atomically verify and accept a pending handoff invitation.
-
-    Prevents two support persons from accepting the same meeting or expired/cancelled calls.
-    """
+    """Atomically verify and accept a pending handoff or specialist invitation."""
     init_and_seed()
     uid = _uuid(user_id)
     eid = _uuid(escalation_id)
     now = datetime.now(timezone.utc)
     expired_hit = False
+    limit_hit = False
 
     with db.session_scope() as s:
         esc = s.scalar(select(Escalation).where(Escalation.id == eid).with_for_update())
@@ -248,43 +279,110 @@ def accept_invitation(user_id: str, escalation_id: str) -> dict:
         if esc.status == EscalationStatus.PINGED and exp <= now:
             esc.status = EscalationStatus.EXPIRED
             esc.responded_at = now
+            _restore_active_if_unaccepted(s, demo)
             expired_hit = True
         elif esc.status != EscalationStatus.PINGED:
             raise SupportError(f"This call is already {esc.status.value.lower()}", 409)
         else:
-            other_accepted = s.scalar(
-                select(Escalation.id).where(
+            is_specialist_invite = (esc.invitation_kind or "AI_HANDOFF") == "SPECIALIST_INVITE"
+            active_accepted = s.scalars(
+                select(Escalation).where(
                     Escalation.session_id == demo.id,
                     Escalation.status == EscalationStatus.ACCEPTED,
                     Escalation.left_at.is_(None),
                     Escalation.id != esc.id,
                 )
-            )
-            if other_accepted is not None:
+            ).all()
+            if not is_specialist_invite and active_accepted:
                 raise SupportError("Another support person has already joined this call", 409)
+            if is_specialist_invite and len(active_accepted) >= max_specialists_per_meeting():
+                esc.status = EscalationStatus.FAILED
+                esc.responded_at = now
+                _restore_active_if_unaccepted(s, demo)
+                limit_hit = True
+            else:
+                user = s.get(User, uid)
+                if user is None or user.account_status != RecordStatus.ACTIVE.value:
+                    raise SupportError("Account is not active", 403)
 
-            user = s.get(User, uid)
-            if user is None or user.account_status != RecordStatus.ACTIVE.value:
-                raise SupportError("Account is not active", 403)
-
-            esc.status = EscalationStatus.ACCEPTED
-            esc.joined_at = now
-            esc.responded_at = now
-            demo.assigned_teammate_id = uid
-            demo.mode = SessionMode.AI_WITH_HUMAN
-            demo.status = SessionStatus.ESCALATED
-            product = s.get(Product, demo.product_id) if demo.product_id else None
-            s.flush()
-            return {
-                "invitation": _incoming_out(esc, demo, product, user),
-                "room_name": demo.room_name,
-                "user_name": user.full_name,
-                "user_role": user.role.value,
-            }
+                prev_assigned = str(demo.assigned_teammate_id) if demo.assigned_teammate_id else None
+                esc.status = EscalationStatus.ACCEPTED
+                esc.joined_at = now
+                esc.responded_at = now
+                if demo.assigned_teammate_id is None:
+                    demo.assigned_teammate_id = uid
+                demo.mode = SessionMode.AI_WITH_HUMAN
+                demo.status = SessionStatus.ESCALATED
+                product = s.get(Product, demo.product_id) if demo.product_id else None
+                inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
+                s.flush()
+                return {
+                    "invitation": _incoming_out(esc, demo, product, user, inviter),
+                    "room_name": demo.room_name,
+                    "user_name": user.full_name,
+                    "user_role": user.role.value,
+                    "department": user.department or "",
+                    "specialty": user.specialty or "",
+                    "designation": user.designation or "",
+                    "previous_assigned_teammate_id": prev_assigned,
+                }
 
     if expired_hit:
         raise SupportError("This call invitation has expired", 409)
+    if limit_hit:
+        raise SupportError("Meeting participant limit reached", 409)
     raise SupportError("Could not accept this call", 409)
+
+
+def rollback_failed_accept(
+    user_id: str,
+    escalation_id: str,
+    reason: str = "Failed to generate meeting access token",
+    previous_assigned_teammate_id: str | None = None,
+) -> dict | None:
+    """Release reservation if token generation fails immediately after accept."""
+    if not db.enabled():
+        return None
+    uid = _uuid(user_id)
+    eid = _uuid(escalation_id)
+    now = datetime.now(timezone.utc)
+    with db.session_scope() as s:
+        esc = s.scalar(select(Escalation).where(Escalation.id == eid).with_for_update())
+        if esc is None or esc.teammate_id != uid:
+            return None
+        demo = s.scalar(select(DemoSession).where(DemoSession.id == esc.session_id).with_for_update())
+        if esc.status == EscalationStatus.ACCEPTED and esc.left_at is None:
+            esc.status = EscalationStatus.FAILED
+            esc.joined_at = None
+            esc.responded_at = now
+        if demo:
+            if previous_assigned_teammate_id is None and demo.assigned_teammate_id == uid:
+                prior = s.scalar(
+                    select(Escalation.id).where(
+                        Escalation.session_id == demo.id,
+                        Escalation.teammate_id == uid,
+                        Escalation.status == EscalationStatus.ACCEPTED,
+                        Escalation.id != esc.id,
+                    )
+                )
+                if prior is None:
+                    demo.assigned_teammate_id = None
+            _restore_active_if_unaccepted(s, demo)
+            remaining = s.scalar(
+                select(Escalation.id).where(
+                    Escalation.session_id == demo.id,
+                    Escalation.status == EscalationStatus.ACCEPTED,
+                    Escalation.left_at.is_(None),
+                )
+            )
+            if remaining is None:
+                demo.mode = SessionMode.AI_ONLY
+        return {
+            "invitation_id": str(esc.id),
+            "user_id": str(uid),
+            "room_name": demo.room_name if demo else "",
+            "reason": reason,
+        }
 
 
 def decline_invitation(user_id: str, escalation_id: str) -> tuple[dict, str]:
@@ -306,13 +404,23 @@ def decline_invitation(user_id: str, escalation_id: str) -> tuple[dict, str]:
             demo = s.scalar(select(DemoSession).where(DemoSession.id == demo.id).with_for_update())
         product = s.get(Product, demo.product_id) if demo and demo.product_id else None
         user = s.get(User, uid)
+        inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
         esc.status = EscalationStatus.DECLINED
         esc.responded_at = now
         if demo:
             _restore_active_if_unaccepted(s, demo)
         s.flush()
         room = demo.room_name if demo else ""
-        payload = _incoming_out(esc, demo, product, user) if demo else {"invitation_id": str(esc.id), "status": "DECLINED"}
+        payload = (
+            _incoming_out(esc, demo, product, user, inviter)
+            if demo
+            else {
+                "invitation_id": str(esc.id),
+                "status": "DECLINED",
+                "invitation_kind": esc.invitation_kind or "AI_HANDOFF",
+                "invited_by_user_id": str(esc.invited_by_user_id) if esc.invited_by_user_id else "",
+            }
+        )
         return payload, room
 
 
@@ -342,10 +450,15 @@ def expire_due_invitations() -> list[dict]:
             row.responded_at = now
             touched_sessions.add(row.session_id)
             demo = s.get(DemoSession, row.session_id)
+            person = s.get(User, row.teammate_id) if row.teammate_id else None
             expired.append({
                 "invitation_id": str(row.id),
+                "session_id": str(row.session_id),
                 "user_id": str(row.teammate_id) if row.teammate_id else "",
+                "teammate_name": person.full_name if person else "",
                 "room_name": demo.room_name if demo else "",
+                "invitation_kind": row.invitation_kind or "AI_HANDOFF",
+                "invited_by_user_id": str(row.invited_by_user_id) if row.invited_by_user_id else "",
             })
         for sid in touched_sessions:
             demo = s.scalar(select(DemoSession).where(DemoSession.id == sid).with_for_update())
@@ -417,7 +530,7 @@ def accept(user_id: str, escalation_id: str) -> dict:
 
 def decline(user_id: str, escalation_id: str) -> dict:
     payload, room = decline_invitation(user_id, escalation_id)
-    if room:
+    if room and payload.get("invitation_kind") != "SPECIALIST_INVITE":
         invite_next(room)
     return payload
 
@@ -427,6 +540,7 @@ def room_meeting_status(user_id: str, room_name: str) -> dict:
     init_and_seed()
     uid = _uuid(user_id)
     with db.session_scope() as s:
+        _expire(s)
         _support(s, user_id)
         demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room_name))
         if demo is None:
@@ -446,13 +560,32 @@ def room_meeting_status(user_id: str, room_name: str) -> dict:
             ) is not None
         if not allowed:
             raise SupportError("You do not have access to this meeting", 403)
+        active_specs = s.scalar(
+            select(func.count()).select_from(Escalation).where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+            )
+        ) or 0
+        pending_specs = s.scalar(
+            select(func.count()).select_from(Escalation).where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.PINGED,
+            )
+        ) or 0
+        product = s.get(Product, demo.product_id) if demo.product_id else None
         return {
             "sessionId": str(demo.id),
             "roomName": demo.room_name,
+            "productName": product.name if product else "",
             "status": demo.status.value,
             "endedBy": demo.ended_by,
             "reason": demo.end_reason,
             "endedAt": _iso(demo.ended_at),
+            "activeSpecialistCount": active_specs,
+            "pendingSpecialistCount": pending_specs,
+            "maxSpecialists": max_specialists_per_meeting(),
+            "maxParticipants": max_meeting_participants(),
         }
 
 
@@ -460,9 +593,18 @@ def meetings(user_id: str) -> list[dict]:
     init_and_seed()
     with db.session_scope() as s:
         user = _support(s, user_id)
+        joined_session_ids = select(Escalation.session_id).where(
+            Escalation.teammate_id == user.id,
+            Escalation.status == EscalationStatus.ACCEPTED,
+        )
         rows = s.scalars(
             select(DemoSession)
-            .where(DemoSession.assigned_teammate_id == user.id)
+            .where(
+                or_(
+                    DemoSession.assigned_teammate_id == user.id,
+                    DemoSession.id.in_(joined_session_ids),
+                )
+            )
             .order_by(DemoSession.started_at.desc())
         ).all()
         return [_meeting_out(s, row) for row in rows]
@@ -475,15 +617,71 @@ def transcript(user_id: str, meeting_id: str) -> dict:
         demo = s.get(DemoSession, _uuid(meeting_id))
         if demo is None or not _can_read(s, user.id, demo):
             raise SupportError("Meeting not found", 404)
-        product = s.get(Product, demo.product_id)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
+        primary = s.get(User, demo.assigned_teammate_id) if demo.assigned_teammate_id else None
+        esc_rows = s.scalars(
+            select(Escalation)
+            .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.ACCEPTED)
+            .order_by(Escalation.joined_at.asc(), Escalation.pinged_at.asc())
+        ).all()
+        user_cache: dict[uuid.UUID, User] = {}
+        for esc in esc_rows:
+            if esc.teammate_id and esc.teammate_id not in user_cache:
+                u = s.get(User, esc.teammate_id)
+                if u:
+                    user_cache[esc.teammate_id] = u
         messages = []
         for index, item in enumerate(demo.transcript or []):
+            sp_type = _speaker(item.get("speaker"))
+            sp_name = str(item.get("speaker_name") or "").strip()
+            if not sp_name:
+                uid_raw = str(item.get("user_id") or "").strip()
+                if uid_raw:
+                    try:
+                        u = user_cache.get(uuid.UUID(uid_raw)) or s.get(User, uuid.UUID(uid_raw))
+                        if u:
+                            sp_name = u.full_name
+                    except ValueError:
+                        pass
+            if not sp_name:
+                if sp_type == "CUSTOMER":
+                    sp_name = demo.prospect_name or "Customer"
+                elif sp_type == "AI":
+                    sp_name = "MetaMate AI"
+                elif sp_type == "SUPPORT_PERSON":
+                    sp_name = (primary.full_name if primary else None) or "Support Person"
+                else:
+                    sp_name = "System"
             messages.append({
                 "id": f"{demo.id}-{index}",
-                "speaker_type": _speaker(item.get("speaker")),
-                "speaker_name": item.get("speaker") or "System",
+                "speaker_type": sp_type,
+                "speaker_name": sp_name,
                 "content": item.get("text") or "",
                 "created_at": item.get("timestamp"),
+            })
+        participants = []
+        seen_names: list[str] = []
+        for esc in esc_rows:
+            u = user_cache.get(esc.teammate_id) if esc.teammate_id else None
+            if u and u.full_name not in seen_names:
+                seen_names.append(u.full_name)
+            inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
+            dur_s = None
+            if esc.joined_at:
+                end_ref = esc.left_at or demo.ended_at
+                if end_ref:
+                    dur_s = max(0, int((end_ref - esc.joined_at).total_seconds()))
+            participants.append({
+                "support_person_id": str(esc.teammate_id) if esc.teammate_id else "",
+                "name": u.full_name if u else "Support Person",
+                "department": u.department if u else None,
+                "expertise": u.specialty if u else None,
+                "joined_at": _iso(esc.joined_at),
+                "left_at": _iso(esc.left_at),
+                "duration_seconds": dur_s,
+                "invitation_status": "LEFT" if esc.left_at else esc.status.value,
+                "invited_by": inviter.full_name if inviter else ("MetaMate AI" if esc.invitation_kind == "AI_HANDOFF" else None),
+                "invitation_reason": esc.trigger_reason,
             })
         return {
             "meeting_id": str(demo.id),
@@ -493,7 +691,8 @@ def transcript(user_id: str, meeting_id: str) -> dict:
             "status": demo.status.value,
             "started_at": _iso(demo.started_at),
             "ended_at": _iso(demo.ended_at),
-            "support_person": user.full_name,
+            "support_person": ", ".join(seen_names) if seen_names else user.full_name,
+            "participants": participants,
             "total_messages": len(messages),
             "messages": messages,
         }
@@ -944,15 +1143,33 @@ def _can_read(s, user_id: uuid.UUID, demo: DemoSession) -> bool:
     return esc is not None
 
 
-def _incoming_out(esc: Escalation, demo: DemoSession, product: Product | None, person: User | None) -> dict:
+def _incoming_out(
+    esc: Escalation,
+    demo: DemoSession,
+    product: Product | None,
+    person: User | None,
+    inviter: User | None = None,
+) -> dict:
     secs = timeout_seconds()
     expires = esc.expires_at or (esc.pinged_at + timedelta(seconds=secs))
+    kind = esc.invitation_kind or "AI_HANDOFF"
+    inviter_name = inviter.full_name if inviter else ""
+    caller = f"{inviter_name} (Support)" if (kind == "SPECIALIST_INVITE" and inviter_name) else "MetaMate AI"
+    if esc.status == EscalationStatus.PINGED:
+        status_out = "PENDING"
+    elif esc.status == EscalationStatus.ACCEPTED and esc.left_at is not None:
+        status_out = "LEFT"
+    else:
+        status_out = esc.status.value
     return {
         "invitation_id": str(esc.id),
         "escalation_id": str(esc.id),
         "session_id": str(demo.id),
         "room_name": demo.room_name,
-        "caller_identity": "MetaMate AI",
+        "caller_identity": caller,
+        "invitation_kind": kind,
+        "invited_by_user_id": str(esc.invited_by_user_id) if esc.invited_by_user_id else "",
+        "invited_by_name": inviter_name,
         "product_id": str(product.id) if product else "",
         "product_name": product.name if product else (os.getenv("DEMO_PRODUCT_NAME") or "MetaMate Product"),
         "customer_name": demo.prospect_name or "Customer",
@@ -961,7 +1178,7 @@ def _incoming_out(esc: Escalation, demo: DemoSession, product: Product | None, p
         "received_at": _iso(esc.pinged_at),
         "expires_at": _iso(expires),
         "timeout_seconds": secs,
-        "status": "PENDING" if esc.status == EscalationStatus.PINGED else esc.status.value,
+        "status": status_out,
         "teammate_id": str(esc.teammate_id) if esc.teammate_id else "",
         "teammate_name": person.full_name if person else "",
     }
@@ -1026,3 +1243,474 @@ def _uuid(value: str) -> uuid.UUID:
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
+
+
+def _resolve_meeting(s, meeting_id_or_room: str, *, for_update: bool = False) -> DemoSession:
+    raw = (meeting_id_or_room or "").strip()
+    if not raw:
+        raise SupportError("Meeting not found", 404)
+    stmt = None
+    try:
+        mid = uuid.UUID(raw)
+        stmt = select(DemoSession).where(DemoSession.id == mid)
+    except ValueError:
+        stmt = select(DemoSession).where(DemoSession.room_name == raw)
+    if for_update:
+        stmt = stmt.with_for_update()
+    demo = s.scalar(stmt)
+    if demo is None:
+        raise SupportError("Meeting not found", 404)
+    return demo
+
+
+def _require_joined_support(s, demo: DemoSession, requester_id: uuid.UUID) -> User:
+    user = s.get(User, requester_id)
+    if (
+        user is None
+        or user.role != UserRole.SUPPORT_PERSON
+        or user.account_status != RecordStatus.ACTIVE.value
+    ):
+        raise SupportError("Active support person account required", 403)
+    joined = s.scalar(
+        select(Escalation.id).where(
+            Escalation.session_id == demo.id,
+            Escalation.teammate_id == requester_id,
+            Escalation.status == EscalationStatus.ACCEPTED,
+            Escalation.left_at.is_(None),
+        )
+    )
+    if joined is None:
+        raise SupportError("Only a Support Person currently joined in this meeting can perform this action", 403)
+    return user
+
+
+def _qualified_specialists_for_meeting(s, demo: DemoSession) -> tuple[bool, set[uuid.UUID], list[User]]:
+    """Return (has_product_assignments, assigned_ids, qualified_active_support_users)."""
+    assigned_ids: set[uuid.UUID] = set()
+    has_assignments = False
+    if demo.product_id:
+        prod = s.get(Product, demo.product_id)
+        if prod and prod.status == RecordStatus.ACTIVE.value:
+            assignments = _active_assignments_for_product(s, demo.product_id)
+            if assignments:
+                has_assignments = True
+                assigned_ids = {row.support_person_id for row in assignments}
+
+    all_active = list(
+        s.scalars(
+            select(User)
+            .where(
+                User.role == UserRole.SUPPORT_PERSON,
+                User.account_status == RecordStatus.ACTIVE.value,
+            )
+            .order_by(User.full_name.asc(), User.id.asc())
+        ).all()
+    )
+
+    if has_assignments:
+        if _allow_general_support_escalation():
+            return True, assigned_ids, all_active
+        general_depts = _general_support_departments()
+        qualified = [
+            u for u in all_active
+            if u.id in assigned_ids or (u.department and u.department.strip().lower() in general_depts)
+        ]
+        return True, assigned_ids, qualified
+
+    if demo.product_id and _require_product_assignment():
+        return False, assigned_ids, []
+    return False, assigned_ids, all_active
+
+
+def _meeting_specialist_counts(s, session_id: uuid.UUID) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
+    """Return (active_user_ids, pending_user_ids) for this meeting."""
+    now = datetime.now(timezone.utc)
+    active_ids = {
+        uid for uid in s.scalars(
+            select(Escalation.teammate_id).where(
+                Escalation.session_id == session_id,
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+                Escalation.teammate_id.is_not(None),
+            )
+        ).all() if uid
+    }
+    pending_ids = {
+        uid for uid in s.scalars(
+            select(Escalation.teammate_id).where(
+                Escalation.session_id == session_id,
+                Escalation.status == EscalationStatus.PINGED,
+                Escalation.teammate_id.is_not(None),
+                or_(Escalation.expires_at.is_(None), Escalation.expires_at > now),
+            )
+        ).all() if uid
+    }
+    return active_ids, pending_ids
+
+
+def _specialist_directory_item(
+    s,
+    person: User,
+    *,
+    product_name: str,
+    product_assigned: bool,
+    active_in_meeting: bool,
+    pending_in_meeting: bool,
+    reserved_elsewhere: bool,
+    remaining_slots: int,
+) -> dict:
+    avail_info = _effective_availability_info(s, person)
+    raw_effective = avail_info["effective_availability"]
+
+    if active_in_meeting or avail_info["in_active_call"] or avail_info["pending_calls"] > 0 or raw_effective == "RINGING":
+        effective = Availability.BUSY.value
+    elif raw_effective == "CALENDAR_BUSY":
+        effective = Availability.BUSY.value
+    elif raw_effective in {Availability.AVAILABLE.value, Availability.BUSY.value, Availability.AWAY.value, Availability.OFFLINE.value}:
+        effective = raw_effective
+    else:
+        effective = person.availability_status.value
+
+    unavailable_reason: str | None = None
+    if active_in_meeting:
+        unavailable_reason = "Already in this meeting"
+    elif pending_in_meeting:
+        unavailable_reason = "Invitation pending for this meeting"
+    elif avail_info["in_active_call"] or reserved_elsewhere:
+        unavailable_reason = "Currently in another active call or reserved"
+    elif avail_info["pending_calls"] > 0 or raw_effective == "RINGING":
+        unavailable_reason = "Responding to another call"
+    elif raw_effective == "CALENDAR_BUSY":
+        unavailable_reason = "Busy on calendar"
+    elif person.availability_status != Availability.AVAILABLE:
+        unavailable_reason = f"Status is {person.availability_status.value}"
+    elif remaining_slots <= 0:
+        unavailable_reason = "Meeting participant limit reached"
+
+    can_invite = (
+        effective == Availability.AVAILABLE.value
+        and raw_effective == Availability.AVAILABLE.value
+        and not active_in_meeting
+        and not pending_in_meeting
+        and not reserved_elsewhere
+        and not avail_info["in_active_call"]
+        and avail_info["pending_calls"] == 0
+        and remaining_slots > 0
+    )
+    initials = "".join(part[:1] for part in (person.full_name or "").split()[:2]).upper() or "S"
+    return {
+        "id": str(person.id),
+        "full_name": person.full_name,
+        "initials": initials,
+        "department": person.department or "",
+        "designation": person.designation or "",
+        "expertise": person.specialty or "",
+        "availability_status": person.availability_status.value,
+        "effective_availability": effective,
+        "product_assigned": product_assigned,
+        "product_name": product_name if product_assigned else "",
+        "in_this_meeting": active_in_meeting,
+        "pending_in_this_meeting": pending_in_meeting,
+        "can_invite": can_invite,
+        "unavailable_reason": unavailable_reason,
+    }
+
+
+def _meeting_invitations_out(s, demo: DemoSession) -> list[dict]:
+    now = datetime.now(timezone.utc)
+    rows = s.scalars(
+        select(Escalation)
+        .where(Escalation.session_id == demo.id)
+        .order_by(Escalation.pinged_at.desc())
+    ).all()
+    product = s.get(Product, demo.product_id) if demo.product_id else None
+    out: list[dict] = []
+    for row in rows:
+        person = s.get(User, row.teammate_id) if row.teammate_id else None
+        inviter = s.get(User, row.invited_by_user_id) if row.invited_by_user_id else None
+        item = _incoming_out(row, demo, product, person, inviter)
+        item["department"] = person.department if person else ""
+        item["expertise"] = person.specialty if person else ""
+        item["joined_at"] = _iso(row.joined_at)
+        item["left_at"] = _iso(row.left_at)
+        item["responded_at"] = _iso(row.responded_at)
+        item["is_expired"] = bool(row.status == EscalationStatus.PINGED and row.expires_at and row.expires_at <= now)
+        out.append(item)
+    return out
+
+
+def eligible_specialists(
+    requester_id: str,
+    meeting_id: str,
+    *,
+    search: str = "",
+    department: str = "",
+    expertise: str = "",
+) -> dict:
+    """List eligible specialists for an active meeting, verified for an already-joined Support Person."""
+    init_and_seed()
+    requester_uid = _uuid(requester_id)
+    terminal = {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}
+
+    with db.session_scope() as s:
+        _expire(s)
+        demo = _resolve_meeting(s, meeting_id)
+        if demo.status in terminal:
+            raise SupportError("This meeting has already ended", 409)
+        _require_joined_support(s, demo, requester_uid)
+
+        product = s.get(Product, demo.product_id) if demo.product_id else None
+        product_name = product.name if product else (os.getenv("DEMO_PRODUCT_NAME") or "General Support")
+        has_assignments, assigned_ids, qualified = _qualified_specialists_for_meeting(s, demo)
+        active_ids, pending_ids = _meeting_specialist_counts(s, demo.id)
+        max_specs = max_specialists_per_meeting()
+        used_slots = len(active_ids) + len(pending_ids)
+        remaining_slots = max(0, max_specs - used_slots)
+        reserved_all = _reserved_ids(s)
+
+        departments: list[str] = sorted({
+            u.department.strip()
+            for u in qualified
+            if u.id != requester_uid and u.department and u.department.strip()
+        })
+
+        search_q = search.strip().lower()
+        dept_q = department.strip().lower()
+        exp_q = expertise.strip().lower()
+
+        items: list[dict] = []
+        for person in qualified:
+            if person.id == requester_uid:
+                continue
+            item = _specialist_directory_item(
+                s,
+                person,
+                product_name=product_name,
+                product_assigned=(person.id in assigned_ids) if has_assignments else True,
+                active_in_meeting=(person.id in active_ids),
+                pending_in_meeting=(person.id in pending_ids),
+                reserved_elsewhere=(person.id in reserved_all and person.id not in active_ids and person.id not in pending_ids),
+                remaining_slots=remaining_slots,
+            )
+            if dept_q and item["department"].lower() != dept_q:
+                continue
+            if exp_q and exp_q not in item["expertise"].lower():
+                continue
+            if search_q:
+                haystack = f"{item['full_name']} {item['department']} {item['designation']} {item['expertise']}".lower()
+                if search_q not in haystack:
+                    continue
+            items.append(item)
+
+        items.sort(key=lambda it: (
+            0 if it["can_invite"] else (1 if it["effective_availability"] == "AVAILABLE" else 2),
+            it["full_name"].lower(),
+        ))
+        return {
+            "meeting_id": str(demo.id),
+            "room_name": demo.room_name,
+            "product_name": product_name,
+            "active_specialist_count": len(active_ids),
+            "pending_invitation_count": len(pending_ids),
+            "max_specialists": max_specs,
+            "max_participants": max_meeting_participants(),
+            "remaining_slots": remaining_slots,
+            "departments": departments,
+            "specialists": items,
+            "invitations": _meeting_invitations_out(s, demo),
+        }
+
+
+def list_meeting_specialists(requester_id: str, meeting_id: str) -> dict:
+    """Return active specialists and invitation statuses for an authorized Support Person."""
+    init_and_seed()
+    requester_uid = _uuid(requester_id)
+    with db.session_scope() as s:
+        _expire(s)
+        demo = _resolve_meeting(s, meeting_id)
+        _require_joined_support(s, demo, requester_uid)
+        active_ids, pending_ids = _meeting_specialist_counts(s, demo.id)
+        max_specs = max_specialists_per_meeting()
+        return {
+            "meeting_id": str(demo.id),
+            "room_name": demo.room_name,
+            "meeting_status": demo.status.value,
+            "active_specialist_count": len(active_ids),
+            "pending_invitation_count": len(pending_ids),
+            "max_specialists": max_specs,
+            "max_participants": max_meeting_participants(),
+            "remaining_slots": max(0, max_specs - len(active_ids) - len(pending_ids)),
+            "invitations": _meeting_invitations_out(s, demo),
+        }
+
+
+def invite_specialist(
+    requester_id: str,
+    meeting_id: str,
+    target_user_id: str,
+    reason: str = "",
+) -> dict:
+    """Atomically verify eligibility, reserve target specialist, and create a SPECIALIST_INVITE."""
+    init_and_seed()
+    requester_uid = _uuid(requester_id)
+    target_uid = _uuid(target_user_id)
+    if requester_uid == target_uid:
+        raise SupportError("You cannot invite yourself to this meeting", 400)
+
+    cleaned_reason = (reason or "").strip()[:500] or "Additional specialist assistance requested"
+    terminal = {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}
+    now = datetime.now(timezone.utc)
+    timeout = timeout_seconds()
+
+    with db.session_scope() as s:
+        _expire(s)
+        demo = _resolve_meeting(s, meeting_id, for_update=True)
+        if demo.status in terminal:
+            raise SupportError("Cannot invite a specialist because the meeting has ended", 409)
+
+        requester = _require_joined_support(s, demo, requester_uid)
+
+        target = s.scalar(select(User).where(User.id == target_uid).with_for_update())
+        if target is None or target.role != UserRole.SUPPORT_PERSON:
+            raise SupportError("Target support specialist not found", 404)
+        if target.account_status != RecordStatus.ACTIVE.value:
+            raise SupportError("Selected specialist account is inactive", 409)
+
+        has_assignments, assigned_ids, qualified = _qualified_specialists_for_meeting(s, demo)
+        if target.id not in {u.id for u in qualified}:
+            if has_assignments and target.id not in assigned_ids:
+                raise SupportError("Selected specialist is not assigned to this product", 403)
+            raise SupportError("Selected specialist is not eligible for this meeting", 403)
+
+        active_ids, pending_ids = _meeting_specialist_counts(s, demo.id)
+        if target.id in active_ids:
+            raise SupportError("This specialist is already in the meeting", 409)
+        if target.id in pending_ids:
+            raise SupportError("This specialist already has a pending invitation for this meeting", 409)
+
+        if len(active_ids) + len(pending_ids) >= max_specialists_per_meeting():
+            raise SupportError("Meeting participant limit reached", 409)
+
+        if target.availability_status != Availability.AVAILABLE:
+            raise SupportError(f"{target.full_name} is currently {target.availability_status.value}", 409)
+
+        reserved = _reserved_ids(s)
+        if target.id in reserved:
+            raise SupportError(f"{target.full_name} is already busy or has an active reservation", 409)
+
+        esc = Escalation(
+            session_id=demo.id,
+            teammate_id=target.id,
+            invited_by_user_id=requester.id,
+            invitation_kind="SPECIALIST_INVITE",
+            trigger_reason=cleaned_reason,
+            prospect_question=cleaned_reason,
+            status=EscalationStatus.PINGED,
+            pinged_at=now,
+            expires_at=now + timedelta(seconds=timeout),
+        )
+        demo.status = SessionStatus.ESCALATED
+        try:
+            with s.begin_nested():
+                s.add(esc)
+                s.flush()
+        except IntegrityError:
+            raise SupportError(f"{target.full_name} already has an active invitation or reservation", 409)
+
+        product = s.get(Product, demo.product_id) if demo.product_id else None
+        payload = _incoming_out(esc, demo, product, target, requester)
+        return {
+            "invitation_id": str(esc.id),
+            "session_id": str(demo.id),
+            "room_name": demo.room_name,
+            "target_user_id": str(target.id),
+            "target_name": target.full_name,
+            "invited_by_user_id": str(requester.id),
+            "invited_by_name": requester.full_name,
+            "invitation": payload,
+        }
+
+
+def cancel_specialist_invitation(
+    requester_id: str,
+    meeting_id: str,
+    invitation_id: str,
+    reason: str = "Invitation cancelled by support specialist",
+) -> dict:
+    """Cancel a pending specialist invitation for a meeting and release the reservation."""
+    init_and_seed()
+    requester_uid = _uuid(requester_id)
+    eid = _uuid(invitation_id)
+    now = datetime.now(timezone.utc)
+
+    with db.session_scope() as s:
+        demo = _resolve_meeting(s, meeting_id, for_update=True)
+        _require_joined_support(s, demo, requester_uid)
+        esc = s.scalar(
+            select(Escalation)
+            .where(Escalation.id == eid, Escalation.session_id == demo.id)
+            .with_for_update()
+        )
+        if esc is None:
+            raise SupportError("Invitation not found for this meeting", 404)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
+        person = s.get(User, esc.teammate_id) if esc.teammate_id else None
+        inviter = s.get(User, esc.invited_by_user_id) if esc.invited_by_user_id else None
+
+        if esc.status == EscalationStatus.CANCELLED:
+            return {
+                "already_cancelled": True,
+                "invitation_id": str(esc.id),
+                "user_id": str(esc.teammate_id) if esc.teammate_id else "",
+                "room_name": demo.room_name,
+                "reason": reason,
+                "status": "CANCELLED",
+                "invitation": _incoming_out(esc, demo, product, person, inviter),
+            }
+        if esc.status != EscalationStatus.PINGED:
+            raise SupportError(f"Cannot cancel invitation because it is already {esc.status.value.lower()}", 409)
+
+        esc.status = EscalationStatus.CANCELLED
+        esc.responded_at = now
+        _restore_active_if_unaccepted(s, demo)
+        s.flush()
+        return {
+            "already_cancelled": False,
+            "invitation_id": str(esc.id),
+            "user_id": str(esc.teammate_id) if esc.teammate_id else "",
+            "room_name": demo.room_name,
+            "reason": reason,
+            "status": "CANCELLED",
+            "invitation": _incoming_out(esc, demo, product, person, inviter),
+        }
+
+
+def leave_meeting(user_id: str, *, meeting_id: str = "", room_name: str = "") -> dict:
+    """Explicitly mark a Support Person as LEFT for one meeting without affecting other participants."""
+    from . import store
+
+    init_and_seed()
+    uid = _uuid(user_id)
+    with db.session_scope() as s:
+        user = _support(s, user_id)
+        demo = _resolve_meeting(s, meeting_id or room_name)
+        allowed = (
+            demo.assigned_teammate_id == uid
+            or s.scalar(
+                select(Escalation.id).where(Escalation.session_id == demo.id, Escalation.teammate_id == uid)
+            ) is not None
+        )
+        if not allowed:
+            raise SupportError("You are not a participant in this meeting", 403)
+        rname = demo.room_name
+        sid = str(demo.id)
+        uname = user.full_name
+    active_after = store.mark_teammate_left(rname, uname, user_id=user_id)
+    return {
+        "ok": True,
+        "session_id": sid,
+        "room_name": rname,
+        "user_id": user_id,
+        "status": "LEFT",
+        "meeting_active": active_after,
+    }

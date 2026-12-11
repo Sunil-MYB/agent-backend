@@ -135,6 +135,12 @@ def meetings(authorization: str | None = Header(default=None)):
     return _call(lambda: support_portal.meetings(str(user.id)))
 
 
+@router.get("/api/support/meetings/room/{room_name}/status")
+def room_meeting_status(room_name: str, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    return _call(lambda: support_portal.room_meeting_status(str(user.id), room_name))
+
+
 @router.get("/api/support/meetings/{meeting_id}/transcript")
 def transcript(meeting_id: str, authorization: str | None = Header(default=None)):
     user = _support(authorization)

@@ -1,6 +1,7 @@
 """Read and write the five MetaMate tables. Every function no-ops when DATABASE_URL is unset."""
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -399,7 +400,7 @@ def append_transcript(room: str, speaker: str, text: str, action: str = "") -> N
             "action": action,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
-        row.transcript = items[-200:]
+        row.transcript = items[-1000:]
 
 
 def team_members() -> list[dict] | None:
@@ -556,31 +557,227 @@ def list_analytics() -> list[dict]:
 def complete_session(room: str) -> None:
     if not db.enabled():
         return
+    session_id_str: str | None = None
     with db.session_scope() as s:
         demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
-        if demo is None or demo.status == SessionStatus.COMPLETED:
+        if demo is None:
             return
-        demo.status = SessionStatus.COMPLETED
-        demo.ended_at = datetime.now(timezone.utc)
-        if s.scalar(select(SessionAnalytics).where(SessionAnalytics.session_id == demo.id)):
-            return
-        transcript = list(demo.transcript or [])
-        questions = [
-            {"question": item.get("text", ""), "answered_by": "HUMAN" if demo.mode == SessionMode.AI_WITH_HUMAN else "AI", "sentiment": ""}
-            for item in transcript
-            if item.get("speaker") == "PROSPECT" and "?" in (item.get("text") or "")
-        ]
-        prospect_turns = sum(1 for item in transcript if item.get("speaker") == "PROSPECT")
-        score = min(100, 35 + prospect_turns * 10 + (15 if demo.mode == SessionMode.AI_WITH_HUMAN else 0))
-        summary = _summary(demo.prospect_name, transcript, demo.mode == SessionMode.AI_WITH_HUMAN)
-        s.add(SessionAnalytics(
-            session_id=demo.id,
-            lead_score=score,
-            summary=summary,
-            questions_asked=questions,
-            friction_points=[q["question"] for q in questions[:5]],
-            action_items=["Follow up with the prospect"] if demo.mode == SessionMode.AI_WITH_HUMAN else ["Send a recap of the AI demo"],
-        ))
+        if demo.status not in {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}:
+            demo.status = SessionStatus.COMPLETED
+            demo.ended_at = datetime.now(timezone.utc)
+        _write_analytics_if_missing(s, demo)
+        session_id_str = str(demo.id)
+    if session_id_str:
+        try:
+            from . import reports
+            reports.schedule_meeting_report(session_id_str)
+        except Exception:
+            pass
+
+
+def _write_analytics_if_missing(s, demo: DemoSession) -> None:
+    if s.scalar(select(SessionAnalytics).where(SessionAnalytics.session_id == demo.id)):
+        return
+    transcript = list(demo.transcript or [])
+    questions = [
+        {"question": item.get("text", ""), "answered_by": "HUMAN" if demo.mode == SessionMode.AI_WITH_HUMAN else "AI", "sentiment": ""}
+        for item in transcript
+        if item.get("speaker") == "PROSPECT" and "?" in (item.get("text") or "")
+    ]
+    prospect_turns = sum(1 for item in transcript if item.get("speaker") == "PROSPECT")
+    score = min(100, 35 + prospect_turns * 10 + (15 if demo.mode == SessionMode.AI_WITH_HUMAN else 0))
+    summary = _summary(demo.prospect_name, transcript, demo.mode == SessionMode.AI_WITH_HUMAN)
+    s.add(SessionAnalytics(
+        session_id=demo.id,
+        lead_score=score,
+        summary=summary,
+        questions_asked=questions,
+        friction_points=[q["question"] for q in questions[:5]],
+        action_items=["Follow up with the prospect"] if demo.mode == SessionMode.AI_WITH_HUMAN else ["Send a recap of the AI demo"],
+    ))
+
+
+def _end_note(ended_by: str, reason: str) -> str:
+    if ended_by == "CUSTOMER":
+        return "Meeting ended by customer"
+    if reason == "CUSTOMER_DISCONNECTED":
+        return "Meeting ended after customer disconnected"
+    return f"Meeting ended ({reason})"
+
+
+def end_demo_session(
+    *,
+    session_id: str | None = None,
+    room_name: str | None = None,
+    ended_by: str = "CUSTOMER",
+    reason: str = "CUSTOMER_ENDED",
+    guest_token: str | None = None,
+    require_guest_token: bool = False,
+) -> dict | None:
+    """Atomically and idempotently transition a meeting to ENDED and finalize transcript/analytics."""
+    if not db.enabled():
+        return None
+    init_and_seed()
+    with db.session_scope() as s:
+        if session_id:
+            try:
+                sid = uuid.UUID(session_id)
+            except ValueError:
+                return None
+            demo = s.scalar(select(DemoSession).where(DemoSession.id == sid).with_for_update())
+        elif room_name:
+            demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room_name).with_for_update())
+        else:
+            return None
+        if demo is None:
+            return None
+        if require_guest_token:
+            if not guest_token or not demo.guest_token or not hmac.compare_digest(guest_token, demo.guest_token):
+                raise PermissionError("Not authorized to end this meeting")
+
+        terminal = {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}
+        if demo.status in terminal:
+            _write_analytics_if_missing(s, demo)
+            return {
+                "already_ended": True,
+                "session_id": str(demo.id),
+                "room_name": demo.room_name,
+                "status": demo.status.value,
+                "ended_by": demo.ended_by or ended_by,
+                "reason": demo.end_reason or reason,
+                "ended_at": (demo.ended_at or datetime.now(timezone.utc)).isoformat(),
+                "assigned_teammate_id": str(demo.assigned_teammate_id) if demo.assigned_teammate_id else None,
+                "cancelled": [],
+            }
+
+        now = datetime.now(timezone.utc)
+        demo.status = SessionStatus.ENDED
+        demo.ended_at = now
+        demo.ended_by = ended_by
+        demo.end_reason = reason
+
+        items = list(demo.transcript or [])
+        items.append({
+            "speaker": "SYSTEM",
+            "text": _end_note(ended_by, reason),
+            "action": "meeting_ended",
+            "timestamp": now.isoformat(),
+        })
+        demo.transcript = items[-200:]
+
+        pending = s.scalars(
+            select(Escalation)
+            .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.PINGED)
+            .with_for_update()
+        ).all()
+        cancelled = []
+        for esc in pending:
+            esc.status = EscalationStatus.CANCELLED
+            esc.responded_at = now
+            cancelled.append({
+                "invitation_id": str(esc.id),
+                "user_id": str(esc.teammate_id) if esc.teammate_id else "",
+                "room_name": demo.room_name,
+                "reason": _end_note(ended_by, reason),
+                "status": "CANCELLED",
+            })
+
+        _write_analytics_if_missing(s, demo)
+        s.flush()
+        return {
+            "already_ended": False,
+            "session_id": str(demo.id),
+            "room_name": demo.room_name,
+            "status": demo.status.value,
+            "ended_by": ended_by,
+            "reason": reason,
+            "ended_at": now.isoformat(),
+            "assigned_teammate_id": str(demo.assigned_teammate_id) if demo.assigned_teammate_id else None,
+            "cancelled": cancelled,
+        }
+
+
+def session_status_by_id(session_id: str) -> dict | None:
+    if not db.enabled():
+        return None
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        return None
+    with db.session_scope() as s:
+        demo = s.get(DemoSession, sid)
+        return _status_payload(demo) if demo else None
+
+
+def session_status_by_room(room_name: str) -> dict | None:
+    if not db.enabled() or not room_name:
+        return None
+    with db.session_scope() as s:
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room_name))
+        return _status_payload(demo) if demo else None
+
+
+def _status_payload(demo: DemoSession) -> dict:
+    return {
+        "sessionId": str(demo.id),
+        "roomName": demo.room_name,
+        "status": demo.status.value,
+        "endedBy": demo.ended_by,
+        "reason": demo.end_reason,
+        "endedAt": demo.ended_at.isoformat() if demo.ended_at else None,
+        "assignedTeammateId": str(demo.assigned_teammate_id) if demo.assigned_teammate_id else None,
+    }
+
+
+def mark_teammate_left(room: str, name: str = "") -> bool:
+    """Return True if the meeting is still active and AI takeover should proceed; False if ended."""
+    if not db.enabled():
+        return True
+    with db.session_scope() as s:
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
+        if demo is None:
+            return False
+        if demo.status in {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}:
+            return False
+        demo.mode = SessionMode.AI_ONLY
+        if demo.status == SessionStatus.ESCALATED:
+            demo.status = SessionStatus.ACTIVE
+        items = list(demo.transcript or [])
+        label = (name or "Support specialist").strip()
+        items.append({
+            "speaker": "SYSTEM",
+            "text": f"{label} left the call",
+            "action": "support_left",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+        demo.transcript = items[-1000:]
+        return True
+
+
+def recent_conversation_context(room: str, limit: int = 12) -> str:
+    """Summarize recent customer/AI/support conversation lines so AI takeover continues smoothly."""
+    if not db.enabled():
+        return ""
+    with db.session_scope() as s:
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
+        if demo is None:
+            return ""
+        lines: list[str] = []
+        for item in demo.transcript or []:
+            if not isinstance(item, dict):
+                continue
+            sp = str(item.get("speaker") or "").upper()
+            action = str(item.get("action") or "")
+            txt = str(item.get("text") or "").strip()
+            if not txt or sp == "SYSTEM" or action in {"meeting_ended", "participant_joined", "support_left", "ai_resumed"}:
+                continue
+            if sp == "PROSPECT":
+                lines.append(f"Customer: {txt}")
+            elif sp == "AGENT":
+                lines.append(f"MetaMate: {txt}")
+            elif sp in {"TEAMMATE", "SUPPORT_PERSON"}:
+                lines.append(f"Support: {txt}")
+        return "\n".join(lines[-limit:])
 
 
 def _summary(name: str, transcript: list, human: bool) -> str:

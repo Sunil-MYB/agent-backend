@@ -7,6 +7,9 @@ from . import db
 
 MIGRATION = Path(__file__).resolve().parent.parent / "migrations" / "001_admin_portal.sql"
 MIGRATION_CALLS = Path(__file__).resolve().parent.parent / "migrations" / "002_incoming_calls.sql"
+MIGRATION_MEETING = Path(__file__).resolve().parent.parent / "migrations" / "003_meeting_termination.sql"
+MIGRATION_REPORTS = Path(__file__).resolve().parent.parent / "migrations" / "004_meeting_reports.sql"
+MIGRATION_FEEDBACK = Path(__file__).resolve().parent.parent / "migrations" / "005_meeting_feedback.sql"
 
 
 def apply_admin_migration() -> None:
@@ -16,10 +19,21 @@ def apply_admin_migration() -> None:
         conn.execute(text("ALTER TYPE availability_status ADD VALUE IF NOT EXISTS 'AWAY'"))
         conn.execute(text("ALTER TYPE escalation_status ADD VALUE IF NOT EXISTS 'EXPIRED'"))
         conn.execute(text("ALTER TYPE escalation_status ADD VALUE IF NOT EXISTS 'CANCELLED'"))
+        conn.execute(text("ALTER TYPE session_status ADD VALUE IF NOT EXISTS 'ENDED'"))
+        conn.execute(text("ALTER TYPE session_status ADD VALUE IF NOT EXISTS 'FAILED'"))
+        has_report_status = conn.execute(text("SELECT 1 FROM pg_type WHERE typname = 'report_status'")).first()
+        if has_report_status is None:
+            conn.execute(text("CREATE TYPE report_status AS ENUM ('PENDING', 'GENERATING', 'COMPLETED', 'FAILED')"))
 
     statements = _statements(MIGRATION.read_text(encoding="utf-8"))
     if MIGRATION_CALLS.exists():
         statements += _statements(MIGRATION_CALLS.read_text(encoding="utf-8"))
+    if MIGRATION_MEETING.exists():
+        statements += _statements(MIGRATION_MEETING.read_text(encoding="utf-8"))
+    if MIGRATION_REPORTS.exists():
+        statements += _statements(MIGRATION_REPORTS.read_text(encoding="utf-8"))
+    if MIGRATION_FEEDBACK.exists():
+        statements += _statements(MIGRATION_FEEDBACK.read_text(encoding="utf-8"))
     with eng.begin() as conn:
         for statement in statements:
             conn.execute(text(statement))

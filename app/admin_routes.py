@@ -1,10 +1,10 @@
 """ADMIN-only routes for URL onboarding and support-person management."""
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from . import admin_portal
+from . import admin_portal, reports, screenshots
 from .routes import _user
 from .models import UserRole
 
@@ -173,3 +173,127 @@ def assign_support(product_id: str, body: AssignBody, authorization: str | None 
 def unassign_support(product_id: str, person_id: str, authorization: str | None = Header(default=None)):
     user = _admin(authorization)
     return _call(lambda: admin_portal.remove_assignment(str(user.id), product_id, person_id))
+
+
+@router.get("/api/admin/reports")
+def list_reports(
+    search: str = "",
+    product: str = "",
+    customer: str = "",
+    status: str = "",
+    support_person: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    page: int = 1,
+    limit: int = 20,
+    authorization: str | None = Header(default=None),
+):
+    _admin(authorization)
+    return reports.list_reports_for_admin(
+        search=search,
+        product_id=product,
+        customer=customer,
+        status=status,
+        support_person_id=support_person,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        limit=limit,
+    )
+
+
+@router.get("/api/admin/meetings/{meeting_id}/report")
+def get_meeting_report(meeting_id: str, authorization: str | None = Header(default=None)):
+    _admin(authorization)
+    detail = reports.get_report_detail(meeting_id)
+    if detail is None:
+        raise HTTPException(404, "Meeting report not found")
+    return detail
+
+
+@router.get("/api/admin/meetings/{meeting_id}/report/pdf")
+def download_meeting_report_pdf(meeting_id: str, authorization: str | None = Header(default=None)):
+    _admin(authorization)
+    loaded = reports.get_report_pdf_bytes(meeting_id)
+    if loaded is None:
+        raise HTTPException(404, "Generated PDF is not available yet")
+    pdf_bytes, filename = loaded
+    safe_name = "".join(c if c.isalnum() or c in "-_." else "-" for c in filename) or "metamate-report.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/api/admin/meetings/{meeting_id}/report/retry")
+async def retry_meeting_report(meeting_id: str, authorization: str | None = Header(default=None)):
+    _admin(authorization)
+    detail = reports.get_report_detail(meeting_id)
+    if detail is None:
+        raise HTTPException(404, "Meeting not found")
+    if detail["meeting_status"] not in {"ENDED", "COMPLETED", "FAILED"}:
+        raise HTTPException(409, "Cannot generate a report while the meeting is still active")
+    if detail["status"] == "GENERATING":
+        raise HTTPException(409, "Report generation is already in progress")
+    if detail["status"] == "COMPLETED":
+        if detail["pdf_status"] != "COMPLETED":
+            return await reports.regenerate_pdf_only(meeting_id)
+        raise HTTPException(409, "Report is already completed")
+    return await reports.generate_report_for_meeting(meeting_id, force_retry=True)
+
+
+@router.post("/api/admin/meetings/{meeting_id}/report/pdf/retry")
+async def retry_meeting_pdf(meeting_id: str, authorization: str | None = Header(default=None)):
+    _admin(authorization)
+    detail = reports.get_report_detail(meeting_id)
+    if detail is None:
+        raise HTTPException(404, "Meeting not found")
+    if detail["status"] != "COMPLETED" or not detail.get("report_data"):
+        raise HTTPException(409, "Structured report must be completed before generating PDF")
+    return await reports.regenerate_pdf_only(meeting_id)
+
+
+@router.get("/api/admin/meetings/{meeting_id}/transcript")
+def get_meeting_transcript(meeting_id: str, authorization: str | None = Header(default=None)):
+    _admin(authorization)
+    detail = reports.get_report_detail(meeting_id)
+    if detail is None:
+        raise HTTPException(404, "Meeting not found")
+    return {
+        "meeting_id": detail["meeting_id"],
+        "room_name": detail["room_name"],
+        "product_name": detail["product_name"],
+        "customer_name": detail["customer_name"],
+        "support_person_name": detail["support_person_name"],
+        "meeting_status": detail["meeting_status"],
+        "started_at": detail["started_at"],
+        "ended_at": detail["ended_at"],
+        "messages": detail["transcript"],
+    }
+
+
+@router.get("/api/admin/meetings/{meeting_id}/screenshots/{screenshot_id}/image")
+def get_meeting_screenshot_image(
+    meeting_id: str,
+    screenshot_id: str,
+    authorization: str | None = Header(default=None),
+):
+    _admin(authorization)
+    try:
+        loaded = screenshots.get_screenshot_bytes(meeting_id, screenshot_id)
+    except ValueError:
+        raise HTTPException(404, "Screenshot not found")
+    except Exception:
+        loaded = None
+    if loaded is None:
+        raise HTTPException(404, "Screenshot not found")
+    data, mime = loaded
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Cache-Control": "private, max-age=300"},
+    )

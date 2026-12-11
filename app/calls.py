@@ -42,6 +42,7 @@ def issue_livekit_token(
     metadata: dict,
     *,
     ttl_minutes: int | None = None,
+    include_agent_dispatch: bool = True,
 ) -> str:
     key, secret = os.getenv("LIVEKIT_API_KEY"), os.getenv("LIVEKIT_API_SECRET")
     if not key or not secret:
@@ -58,8 +59,9 @@ def issue_livekit_token(
             can_subscribe=True,
             can_publish_data=True,
         ))
-        .with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=agent_name())]))
     )
+    if include_agent_dispatch:
+        token = token.with_room_config(api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name=agent_name())]))
     if ttl_minutes is not None:
         token = token.with_ttl(timedelta(minutes=ttl_minutes))
     return token.to_jwt()
@@ -270,32 +272,75 @@ async def accept_call(user_id: str, escalation_id: str) -> dict:
     _cancel_timer(escalation_id)
     room_name = accepted["room_name"]
     name = accepted["user_name"]
-    token = issue_livekit_token(
-        room_name,
-        f"teammate-{secrets.token_hex(3)}",
-        name,
-        {
-            "role": "teammate",
-            "account_role": accepted["user_role"],
-            "user_id": user_id,
-            "name": name,
-        },
-        ttl_minutes=10,
-    )
+    inv = accepted["invitation"]
+    try:
+        token = issue_livekit_token(
+            room_name,
+            f"teammate-{secrets.token_hex(3)}",
+            name,
+            {
+                "role": "teammate",
+                "account_role": accepted["user_role"],
+                "user_id": user_id,
+                "name": name,
+                "department": accepted.get("department") or "",
+                "specialty": accepted.get("specialty") or "",
+                "designation": accepted.get("designation") or "",
+            },
+            ttl_minutes=10,
+            include_agent_dispatch=False,
+        )
+    except Exception as exc:
+        await asyncio.to_thread(
+            support_portal.rollback_failed_accept,
+            user_id,
+            escalation_id,
+            str(exc),
+            accepted.get("previous_assigned_teammate_id"),
+        )
+        if inv.get("invitation_kind") == "SPECIALIST_INVITE":
+            await sio.emit(
+                "specialist:invite_updated",
+                {
+                    "invitation_id": escalation_id,
+                    "session_id": inv.get("session_id", ""),
+                    "room_name": room_name,
+                    "status": "FAILED",
+                    "teammate_id": user_id,
+                    "teammate_name": name,
+                    "reason": "Could not generate LiveKit token",
+                },
+                room=room_group(room_name),
+            )
+        raise support_portal.SupportError(f"Could not generate LiveKit access token: {exc}", 500)
+
     out = {
         "invitation_id": escalation_id,
-        "session_id": accepted["invitation"]["session_id"],
+        "session_id": inv["session_id"],
         "room_name": room_name,
         "token": token,
         "livekit_url": os.getenv("LIVEKIT_URL", ""),
         "role": "teammate",
         "name": name,
         "status": "ACCEPTED",
-        "invitation": accepted["invitation"],
+        "invitation": inv,
     }
     for sid in list(_user_sids.get(user_id, ())):
         await sio.enter_room(sid, room_group(room_name))
     await sio.emit("call:accepted", out, room=user_room(user_id))
+    if inv.get("invitation_kind") == "SPECIALIST_INVITE":
+        await sio.emit(
+            "specialist:invite_updated",
+            {
+                "invitation_id": escalation_id,
+                "session_id": inv.get("session_id", ""),
+                "room_name": room_name,
+                "status": "ACCEPTED",
+                "teammate_id": user_id,
+                "teammate_name": name,
+            },
+            room=room_group(room_name),
+        )
     return out
 
 
@@ -307,8 +352,120 @@ async def decline_call(user_id: str, escalation_id: str) -> dict:
         {"invitation_id": escalation_id, "room_name": room_name, "status": "DECLINED"},
         room=user_room(user_id),
     )
+    if declined.get("invitation_kind") == "SPECIALIST_INVITE":
+        if room_name:
+            await sio.emit(
+                "specialist:invite_updated",
+                {
+                    "invitation_id": escalation_id,
+                    "session_id": declined.get("session_id", ""),
+                    "room_name": room_name,
+                    "status": "DECLINED",
+                    "teammate_id": declined.get("teammate_id", user_id),
+                    "teammate_name": declined.get("teammate_name", ""),
+                },
+                room=room_group(room_name),
+            )
+        return {"invitation": declined, "next_invitation_id": None}
     next_id = await dispatch_next_for_room(room_name) if room_name else None
     return {"invitation": declined, "next_invitation_id": next_id}
+
+
+async def invite_specialist_call(
+    requester_id: str,
+    meeting_id: str,
+    target_user_id: str,
+    reason: str = "",
+) -> dict:
+    created = await asyncio.to_thread(
+        support_portal.invite_specialist,
+        requester_id,
+        meeting_id,
+        target_user_id,
+        reason,
+    )
+    await dispatch_incoming_call(created["invitation_id"])
+    await sio.emit(
+        "specialist:invited",
+        {
+            "invitation_id": created["invitation_id"],
+            "session_id": created["session_id"],
+            "room_name": created["room_name"],
+            "target_user_id": created["target_user_id"],
+            "target_name": created["target_name"],
+            "invited_by_user_id": created["invited_by_user_id"],
+            "invited_by_name": created["invited_by_name"],
+            "invitation": created["invitation"],
+        },
+        room=room_group(created["room_name"]),
+    )
+    return created
+
+
+async def cancel_specialist_call(
+    requester_id: str,
+    meeting_id: str,
+    invitation_id: str,
+    reason: str = "Invitation cancelled by support specialist",
+) -> dict:
+    res = await asyncio.to_thread(
+        support_portal.cancel_specialist_invitation,
+        requester_id,
+        meeting_id,
+        invitation_id,
+        reason,
+    )
+    _cancel_timer(invitation_id)
+    if not res.get("already_cancelled"):
+        if res.get("user_id"):
+            await sio.emit(
+                "call:cancelled",
+                {
+                    "invitation_id": res["invitation_id"],
+                    "user_id": res["user_id"],
+                    "room_name": res["room_name"],
+                    "reason": res["reason"],
+                    "status": "CANCELLED",
+                },
+                room=user_room(res["user_id"]),
+            )
+        if res.get("room_name"):
+            await sio.emit(
+                "specialist:invite_updated",
+                {
+                    "invitation_id": res["invitation_id"],
+                    "room_name": res["room_name"],
+                    "status": "CANCELLED",
+                    "teammate_id": res.get("user_id", ""),
+                    "teammate_name": (res.get("invitation") or {}).get("teammate_name", ""),
+                },
+                room=room_group(res["room_name"]),
+            )
+    return res
+
+
+async def leave_meeting_call(user_id: str, *, meeting_id: str = "", room_name: str = "") -> dict:
+    res = await asyncio.to_thread(
+        support_portal.leave_meeting,
+        user_id,
+        meeting_id=meeting_id,
+        room_name=room_name,
+    )
+    rname = res.get("room_name") or room_name
+    if rname:
+        for sid in list(_user_sids.get(user_id, ())):
+            await sio.leave_room(sid, room_group(rname))
+        await sio.emit(
+            "specialist:left",
+            {
+                "session_id": res.get("session_id", ""),
+                "room_name": rname,
+                "user_id": user_id,
+                "status": "LEFT",
+            },
+            room=room_group(rname),
+        )
+    return res
 
 
 async def dispatch_next_for_room(room_name: str) -> str | None:
@@ -409,7 +566,11 @@ async def terminate_meeting(
     assigned_uid = result.get("assigned_teammate_id")
     if assigned_uid:
         notified_users.add(assigned_uid)
-        await sio.emit("meeting:ended", event_payload, room=user_room(assigned_uid))
+    for uid in result.get("active_teammate_ids") or []:
+        if uid:
+            notified_users.add(uid)
+    for uid in notified_users:
+        await sio.emit("meeting:ended", event_payload, room=user_room(uid))
 
     await sio.emit("meeting:ended", event_payload, room=room_group(result["room_name"]))
 
@@ -436,6 +597,8 @@ async def notify_participant_event(
     payload = {"room_name": room_name, "identity": identity, "name": name, "role": role}
     for uid in targets:
         await sio.emit(event_name, payload, room=user_room(uid))
+    if room_name:
+        await sio.emit(event_name, payload, room=room_group(room_name))
 
 
 async def _fetch_livekit_presence(room_names: list[str]) -> dict[str, set[str] | None] | None:
@@ -484,7 +647,21 @@ async def sweep_expired_calls() -> list[dict]:
                 room=user_room(item["user_id"]),
             )
         if item["room_name"]:
-            await dispatch_next_for_room(item["room_name"])
+            if item.get("invitation_kind") == "SPECIALIST_INVITE":
+                await sio.emit(
+                    "specialist:invite_updated",
+                    {
+                        "invitation_id": item["invitation_id"],
+                        "session_id": item.get("session_id", ""),
+                        "room_name": item["room_name"],
+                        "status": "EXPIRED",
+                        "teammate_id": item.get("user_id", ""),
+                        "teammate_name": item.get("teammate_name", ""),
+                    },
+                    room=room_group(item["room_name"]),
+                )
+            else:
+                await dispatch_next_for_room(item["room_name"])
     try:
         open_rooms = await asyncio.to_thread(support_portal.open_accepted_rooms)
         presence = await _fetch_livekit_presence(open_rooms) if open_rooms else None

@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
     Agent, AgentSession, JobContext, JobExecutorType, JobProcess, RunContext,
-    WorkerOptions, cli, function_tool, llm, room_io,
+    WorkerOptions, cli, function_tool, llm, room_io, stt,
 )
 from livekit.plugins import deepgram, google, openai, silero
 
@@ -455,6 +455,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
     _disconnect_task: asyncio.Task | None = None
     _closing = False
+    _current_mode = "active"
+    _stt_tasks: dict[str, asyncio.Task] = {}
     _capture_lock = asyncio.Lock()
     _last_capture_at = 0.0
     _capture_tasks: set[asyncio.Task] = set()
@@ -509,6 +511,10 @@ async def entrypoint(ctx: JobContext) -> None:
 
     async def cleanup():
         await takeover.cancel_all()
+        for t in list(_stt_tasks.values()):
+            if not t.done():
+                t.cancel()
+        _stt_tasks.clear()
         if _disconnect_task and not _disconnect_task.done():
             _disconnect_task.cancel()
         try:
@@ -622,7 +628,8 @@ async def entrypoint(ctx: JobContext) -> None:
             speaker = "AGENT"
         else:
             return
-        asyncio.create_task(asyncio.to_thread(store.append_transcript, ctx.room.name, speaker, text))
+        sp_name = (prospect.get("name") or "Customer") if speaker == "PROSPECT" else "MetaMate AI"
+        asyncio.create_task(asyncio.to_thread(store.append_transcript, ctx.room.name, speaker, text, speaker_name=sp_name))
 
     session.on("conversation_item_added", on_conversation_item)
     await session.start(
@@ -673,6 +680,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # --- human in the loop -------------------------------------------------------------
     async def set_mode(mode: str):
+        nonlocal _current_mode
+        _current_mode = mode
         session.input.set_audio_enabled(mode == "active")
         await agent.emit({"type": "mode", "mode": mode})
 
@@ -748,7 +757,7 @@ async def entrypoint(ctx: JobContext) -> None:
         room_name=ctx.room.name,
         grace_seconds=float(os.getenv("SUPPORT_DISCONNECT_GRACE_SECONDS", "10")),
         notify_left_fn=_notify_teammate_left,
-        mark_left_db_fn=lambda name: asyncio.to_thread(store.mark_teammate_left, ctx.room.name, name),
+        mark_left_db_fn=lambda name, user_id="": asyncio.to_thread(store.mark_teammate_left, ctx.room.name, name, user_id=user_id),
         is_meeting_active_fn=_is_meeting_active,
         resume_media_fn=_resume_media,
         get_context_fn=lambda: asyncio.to_thread(store.recent_conversation_context, ctx.room.name),
@@ -759,20 +768,34 @@ async def entrypoint(ctx: JobContext) -> None:
 
     async def on_teammate_join(p: rtc.RemoteParticipant):
         p_meta = meta(p)
-        reconnected = await takeover.handle_join(p.identity, p.name or "Support", str(p_meta.get("user_id") or ""))
+        uid = str(p_meta.get("user_id") or "")
+        had_active_before = bool(takeover.active_identities())
+        reconnected = await takeover.handle_join(p.identity, p.name or "Support", uid)
         if not await _is_meeting_active():
             return
-        session.interrupt()
+        if not had_active_before:
+            session.interrupt()
         await set_mode("standby")
         if reconnected:
             await agent.emit({"type": "notice", "text": f"{p.name or 'Support specialist'} reconnected."})
             return
-        brief = ""
-        if agent.last_escalation:
-            brief = f" {p.name}, {prospect['name']} was asking: {agent.last_escalation['reason']}."
-        session.say(f"{p.name} from our team has joined us.{brief} Over to you, {p.name}.")
-        await asyncio.to_thread(store.mark_teammate_joined, ctx.room.name, p.name or "")
-        await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", f"{p.name} joined the call", "participant_joined")
+        if not had_active_before:
+            brief = ""
+            if agent.last_escalation:
+                brief = f" {p.name}, {prospect['name']} was asking: {agent.last_escalation['reason']}."
+            session.say(f"{p.name} from our team has joined us.{brief} Over to you, {p.name}.")
+        else:
+            await agent.emit({"type": "notice", "text": f"{p.name or 'Support specialist'} joined the call."})
+        await asyncio.to_thread(store.mark_teammate_joined, ctx.room.name, p.name or "", uid)
+        await asyncio.to_thread(
+            store.append_transcript,
+            ctx.room.name,
+            "TEAMMATE",
+            f"{p.name or 'Support specialist'} joined the call",
+            "participant_joined",
+            speaker_name=p.name or "Support specialist",
+            user_id=uid,
+        )
         await _post_internal("/api/internal/calls/participant", {
             "room_name": ctx.room.name,
             "event": "joined",
@@ -798,6 +821,10 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         _closing = True
         await takeover.cancel_all()
+        for t in list(_stt_tasks.values()):
+            if not t.done():
+                t.cancel()
+        _stt_tasks.clear()
         ok, status_code, _body = await _post_internal("/api/internal/calls/end", {
             "room_name": ctx.room.name,
             "ended_by": ended_by,
@@ -894,8 +921,18 @@ async def entrypoint(ctx: JobContext) -> None:
             msg = await agent.escalate("other", "The prospect asked to speak with a person")
             session.generate_reply(instructions=msg, tool_choice="none")
         elif kind == "chat" and data.get("text"):
-            speaker = "TEAMMATE" if sender and sender.identity in active_mates else "PROSPECT"
-            await asyncio.to_thread(store.append_transcript, ctx.room.name, speaker, data["text"])
+            is_mate = bool(sender and (sender.identity in active_mates or meta(sender).get("role") == "teammate"))
+            speaker = "SUPPORT_PERSON" if is_mate else "PROSPECT"
+            sp_name = (sender.name if sender and sender.name else None) or ("Support" if is_mate else (prospect.get("name") or "Customer"))
+            sp_uid = str(meta(sender).get("user_id") or "") if (sender and is_mate) else ""
+            await asyncio.to_thread(
+                store.append_transcript,
+                ctx.room.name,
+                speaker,
+                data["text"],
+                speaker_name=sp_name,
+                user_id=sp_uid,
+            )
         elif kind == "handback" and sender and sender.identity in active_mates:
             await set_mode("active")
             session.generate_reply(
@@ -905,7 +942,15 @@ async def entrypoint(ctx: JobContext) -> None:
                 tool_choice="none",
             )
         elif kind == "teammate_command" and sender and sender.identity in active_mates and data.get("text"):
-            await asyncio.to_thread(store.append_transcript, ctx.room.name, "TEAMMATE", data["text"])
+            await asyncio.to_thread(
+                store.append_transcript,
+                ctx.room.name,
+                "TEAMMATE",
+                data["text"],
+                "teammate_command",
+                speaker_name=sender.name or "Support",
+                user_id=str(meta(sender).get("user_id") or ""),
+            )
             agent.captured_by = "SUPPORT_PERSON"
             session.generate_reply(user_input=f"[Teammate {sender.name}]: {data['text']}")
 
@@ -927,13 +972,111 @@ async def entrypoint(ctx: JobContext) -> None:
             }))
 
     def on_participant_disconnected(p: rtc.RemoteParticipant):
+        for key in [k for k in _stt_tasks if k.startswith(f"{p.identity}:")]:
+            t = _stt_tasks.pop(key, None)
+            if t and not t.done():
+                t.cancel()
         if meta(p).get("role") == "teammate" or p.identity in takeover.active_identities():
             asyncio.create_task(on_teammate_leave(p))
         elif meta(p).get("role") == "prospect" or p.identity == prospect_p.identity:
             asyncio.create_task(on_prospect_leave(p))
 
+    async def _transcribe_human_track(p: rtc.RemoteParticipant, track: rtc.Track) -> None:
+        if not os.getenv("DEEPGRAM_API_KEY"):
+            return
+        p_meta = meta(p)
+        p_role = p_meta.get("role") or ("prospect" if p.identity == prospect_p.identity else "")
+        if p_role not in {"teammate", "prospect"}:
+            return
+        uid = str(p_meta.get("user_id") or "")
+        sp_name = p.name or ("Support" if p_role == "teammate" else (prospect.get("name") or "Customer"))
+        audio_stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
+        stt_impl = deepgram.STT(model="nova-3")
+        stt_stream = stt_impl.stream()
+
+        async def _pump_audio():
+            try:
+                async for frame_ev in audio_stream:
+                    if _closing:
+                        break
+                    if p_role == "prospect" and _current_mode != "standby":
+                        continue
+                    stt_stream.push_frame(frame_ev.frame)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                log.debug("human audio pump stopped for %s: %s", p.identity, exc)
+            finally:
+                try:
+                    stt_stream.end_input()
+                except Exception:
+                    pass
+
+        pump_task = asyncio.create_task(_pump_audio())
+        try:
+            async for ev in stt_stream:
+                if _closing:
+                    break
+                if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT and ev.alternatives:
+                    txt = (ev.alternatives[0].text or "").strip()
+                    if not txt:
+                        continue
+                    if p_role == "prospect" and _current_mode != "standby":
+                        continue
+                    sp_code = "SUPPORT_PERSON" if p_role == "teammate" else "PROSPECT"
+                    await asyncio.to_thread(
+                        store.append_transcript,
+                        ctx.room.name,
+                        sp_code,
+                        txt,
+                        speaker_name=sp_name,
+                        user_id=uid,
+                    )
+                    await agent.emit({
+                        "type": "transcript_line",
+                        "identity": p.identity,
+                        "speaker_name": sp_name,
+                        "role": sp_code,
+                        "text": txt,
+                    })
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.debug("human STT loop stopped for %s: %s", p.identity, exc)
+        finally:
+            if not pump_task.done():
+                pump_task.cancel()
+            try:
+                await stt_stream.aclose()
+            except Exception:
+                pass
+            try:
+                await audio_stream.aclose()
+            except Exception:
+                pass
+
+    def on_track_subscribed(track: rtc.Track, _pub: rtc.RemoteTrackPublication, p: rtc.RemoteParticipant):
+        if track.kind != rtc.TrackKind.KIND_AUDIO:
+            return
+        p_role = meta(p).get("role") or ("prospect" if p.identity == prospect_p.identity else "")
+        if p_role not in {"teammate", "prospect"}:
+            return
+        key = f"{p.identity}:{track.sid}"
+        prev = _stt_tasks.pop(key, None)
+        if prev and not prev.done():
+            prev.cancel()
+        _stt_tasks[key] = asyncio.create_task(_transcribe_human_track(p, track))
+
+    def on_track_unsubscribed(track: rtc.Track, _pub: rtc.RemoteTrackPublication, p: rtc.RemoteParticipant):
+        key = f"{p.identity}:{track.sid}"
+        task = _stt_tasks.pop(key, None)
+        if task and not task.done():
+            task.cancel()
+
     ctx.room.on("participant_connected", on_participant_connected)
     ctx.room.on("participant_disconnected", on_participant_disconnected)
+    ctx.room.on("track_subscribed", on_track_subscribed)
+    ctx.room.on("track_unsubscribed", on_track_unsubscribed)
     ctx.room.on("data_received", lambda pkt: asyncio.create_task(on_data(pkt)))
 
 

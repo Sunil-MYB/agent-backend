@@ -30,6 +30,15 @@ class PushUnsubscribeBody(BaseModel):
     endpoint: str
 
 
+class InviteSpecialistBody(BaseModel):
+    support_person_id: str
+    reason: str = ""
+
+
+class CancelInvitationBody(BaseModel):
+    reason: str = "Invitation cancelled by support specialist"
+
+
 def _support(authorization: str | None):
     return _user(authorization, UserRole.SUPPORT_PERSON.value)
 
@@ -145,3 +154,85 @@ def room_meeting_status(room_name: str, authorization: str | None = Header(defau
 def transcript(meeting_id: str, authorization: str | None = Header(default=None)):
     user = _support(authorization)
     return _call(lambda: support_portal.transcript(str(user.id), meeting_id))
+
+
+@router.get("/api/support/meetings/{meeting_id}/eligible-specialists")
+def eligible_specialists(
+    meeting_id: str,
+    search: str = "",
+    department: str = "",
+    expertise: str = "",
+    authorization: str | None = Header(default=None),
+):
+    user = _support(authorization)
+    return _call(
+        lambda: support_portal.eligible_specialists(
+            str(user.id),
+            meeting_id,
+            search=search,
+            department=department,
+            expertise=expertise,
+        )
+    )
+
+
+@router.get("/api/support/meetings/{meeting_id}/specialists")
+def meeting_specialists(meeting_id: str, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    return _call(lambda: support_portal.list_meeting_specialists(str(user.id), meeting_id))
+
+
+@router.post("/api/support/meetings/{meeting_id}/invite-specialist")
+async def invite_specialist(
+    meeting_id: str,
+    body: InviteSpecialistBody,
+    authorization: str | None = Header(default=None),
+):
+    user = _support(authorization)
+    try:
+        return await calls.invite_specialist_call(
+            str(user.id),
+            meeting_id,
+            body.support_person_id,
+            body.reason,
+        )
+    except support_portal.SupportError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@router.post("/api/support/meetings/{meeting_id}/invitations/{invitation_id}/cancel")
+async def cancel_specialist_invitation(
+    meeting_id: str,
+    invitation_id: str,
+    body: CancelInvitationBody | None = None,
+    authorization: str | None = Header(default=None),
+):
+    user = _support(authorization)
+    reason = body.reason if body and body.reason else "Invitation cancelled by support specialist"
+    try:
+        return await calls.cancel_specialist_call(
+            str(user.id),
+            meeting_id,
+            invitation_id,
+            reason,
+        )
+    except support_portal.SupportError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@router.post("/api/support/meetings/{meeting_id}/leave")
+async def leave_meeting(meeting_id: str, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    try:
+        return await calls.leave_meeting_call(str(user.id), meeting_id=meeting_id)
+    except support_portal.SupportError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@router.post("/api/support/meetings/room/{room_name}/leave")
+async def leave_meeting_by_room(room_name: str, authorization: str | None = Header(default=None)):
+    user = _support(authorization)
+    try:
+        return await calls.leave_meeting_call(str(user.id), room_name=room_name)
+    except support_portal.SupportError as exc:
+        raise HTTPException(exc.status, str(exc))

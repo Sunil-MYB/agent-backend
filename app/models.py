@@ -180,6 +180,8 @@ class Escalation(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("demo_sessions.id"), index=True)
     teammate_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    invited_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    invitation_kind: Mapped[str] = mapped_column(String(32), default="AI_HANDOFF", server_default="AI_HANDOFF")
     trigger_reason: Mapped[str] = mapped_column(Text)
     prospect_question: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[EscalationStatus] = mapped_column(

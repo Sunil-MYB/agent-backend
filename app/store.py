@@ -432,20 +432,33 @@ def mark_session_active(room: str) -> None:
             row.status = SessionStatus.ACTIVE
 
 
-def append_transcript(room: str, speaker: str, text: str, action: str = "") -> None:
+def append_transcript(
+    room: str,
+    speaker: str,
+    text: str,
+    action: str = "",
+    *,
+    speaker_name: str = "",
+    user_id: str = "",
+) -> None:
     if not db.enabled() or not text:
         return
     with db.session_scope() as s:
-        row = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
+        row = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
         if row is None:
             return
         items = list(row.transcript or [])
-        items.append({
+        entry: dict = {
             "speaker": speaker,
             "text": text,
             "action": action,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+        }
+        if speaker_name:
+            entry["speaker_name"] = speaker_name
+        if user_id:
+            entry["user_id"] = user_id
+        items.append(entry)
         row.transcript = items[-1000:]
 
 
@@ -548,30 +561,41 @@ def respond_escalation(escalation_id: str, user_id: str, decision: str) -> dict:
         return _escalation_out(esc, demo)
 
 
-def mark_teammate_joined(room: str, name: str) -> None:
+def mark_teammate_joined(room: str, name: str, user_id: str = "") -> None:
     if not db.enabled():
         return
+    uid: uuid.UUID | None = None
+    if user_id:
+        try:
+            uid = uuid.UUID(user_id)
+        except ValueError:
+            uid = None
     with db.session_scope() as s:
-        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
         if demo is None:
             return
-        user = s.scalar(
-            select(User).where(
-                User.full_name == name,
-                User.role.in_([UserRole.TEAMMATE, UserRole.SUPPORT_PERSON]),
+        user = s.get(User, uid) if uid is not None else None
+        if user is None and name:
+            user = s.scalar(
+                select(User).where(
+                    User.full_name == name,
+                    User.role.in_([UserRole.TEAMMATE, UserRole.SUPPORT_PERSON]),
+                )
             )
+        esc_stmt = select(Escalation).where(
+            Escalation.session_id == demo.id,
+            Escalation.status == EscalationStatus.PINGED,
         )
-        esc = s.scalar(
-            select(Escalation)
-            .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.PINGED)
-            .order_by(Escalation.pinged_at.desc())
-        )
+        if user is not None:
+            esc_stmt = esc_stmt.where(Escalation.teammate_id == user.id)
+        esc = s.scalar(esc_stmt.order_by(Escalation.pinged_at.desc()).with_for_update())
         if esc and (user is None or esc.teammate_id == user.id):
             now = datetime.now(timezone.utc)
             esc.status = EscalationStatus.ACCEPTED
             esc.joined_at = now
             esc.responded_at = esc.responded_at or now
-            demo.assigned_teammate_id = esc.teammate_id
+            if demo.assigned_teammate_id is None:
+                demo.assigned_teammate_id = esc.teammate_id
             demo.mode = SessionMode.AI_WITH_HUMAN
 
 
@@ -752,8 +776,17 @@ def end_demo_session(
                 Escalation.left_at.is_(None),
             ).with_for_update()
         ).all()
+        active_teammate_ids: list[str] = []
         for esc in joined_active:
             esc.left_at = now
+            if esc.teammate_id:
+                uid_s = str(esc.teammate_id)
+                if uid_s not in active_teammate_ids:
+                    active_teammate_ids.append(uid_s)
+        if demo.assigned_teammate_id:
+            primary_s = str(demo.assigned_teammate_id)
+            if primary_s not in active_teammate_ids:
+                active_teammate_ids.append(primary_s)
 
         _write_analytics_if_missing(s, demo)
         s.flush()
@@ -766,6 +799,7 @@ def end_demo_session(
             "reason": reason,
             "ended_at": now.isoformat(),
             "assigned_teammate_id": str(demo.assigned_teammate_id) if demo.assigned_teammate_id else None,
+            "active_teammate_ids": active_teammate_ids,
             "cancelled": cancelled,
         }
 
@@ -817,6 +851,15 @@ def mark_teammate_left(room: str, name: str = "", user_id: str = "") -> bool:
         demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
         if demo is None:
             return False
+        if uid is None and name.strip():
+            matched = s.scalar(
+                select(User).where(
+                    User.full_name == name.strip(),
+                    User.role.in_([UserRole.TEAMMATE, UserRole.SUPPORT_PERSON]),
+                )
+            )
+            if matched is not None:
+                uid = matched.id
         esc_stmt = select(Escalation).where(
             Escalation.session_id == demo.id,
             Escalation.status == EscalationStatus.ACCEPTED,
@@ -824,11 +867,25 @@ def mark_teammate_left(room: str, name: str = "", user_id: str = "") -> bool:
         )
         if uid is not None:
             esc_stmt = esc_stmt.where(Escalation.teammate_id == uid)
-        for esc in s.scalars(esc_stmt.with_for_update()).all():
+        to_close = s.scalars(esc_stmt.with_for_update()).all()
+        for esc in to_close:
             esc.left_at = now
 
         if demo.status in {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}:
             return False
+
+        # If this user already has a closed ACCEPTED row and no open row, avoid appending a duplicate transcript line.
+        already_closed = False
+        if not to_close and uid is not None:
+            already_closed = s.scalar(
+                select(Escalation.id).where(
+                    Escalation.session_id == demo.id,
+                    Escalation.teammate_id == uid,
+                    Escalation.status == EscalationStatus.ACCEPTED,
+                    Escalation.left_at.is_not(None),
+                )
+            ) is not None
+
         remaining_active = s.scalar(
             select(Escalation.id).where(
                 Escalation.session_id == demo.id,
@@ -836,19 +893,31 @@ def mark_teammate_left(room: str, name: str = "", user_id: str = "") -> bool:
                 Escalation.left_at.is_(None),
             )
         )
+        pending_pinged = s.scalar(
+            select(Escalation.id).where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.PINGED,
+            )
+        )
         if remaining_active is None:
             demo.mode = SessionMode.AI_ONLY
-            if demo.status == SessionStatus.ESCALATED:
+            if demo.status == SessionStatus.ESCALATED and pending_pinged is None:
                 demo.status = SessionStatus.ACTIVE
-        items = list(demo.transcript or [])
-        label = (name or "Support specialist").strip()
-        items.append({
-            "speaker": "SYSTEM",
-            "text": f"{label} left the call",
-            "action": "support_left",
-            "timestamp": now.isoformat(),
-        })
-        demo.transcript = items[-1000:]
+        if not already_closed:
+            items = list(demo.transcript or [])
+            label = (name or "Support specialist").strip()
+            entry: dict = {
+                "speaker": "SYSTEM",
+                "text": f"{label} left the call",
+                "action": "support_left",
+                "timestamp": now.isoformat(),
+            }
+            if uid is not None:
+                entry["user_id"] = str(uid)
+            if label:
+                entry["speaker_name"] = label
+            items.append(entry)
+            demo.transcript = items[-1000:]
         return True
 
 
@@ -874,7 +943,8 @@ def recent_conversation_context(room: str, limit: int = 12) -> str:
             elif sp == "AGENT":
                 lines.append(f"MetaMate: {txt}")
             elif sp in {"TEAMMATE", "SUPPORT_PERSON"}:
-                lines.append(f"Support: {txt}")
+                who = str(item.get("speaker_name") or "Support").strip() or "Support"
+                lines.append(f"{who}: {txt}")
         return "\n".join(lines[-limit:])
 
 

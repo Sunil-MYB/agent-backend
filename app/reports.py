@@ -111,6 +111,7 @@ class LLMReportDraft(BaseModel):
     product_features_demonstrated: list[FeatureItem] = Field(default_factory=list)
     questions_and_answers: list[QAItem] = Field(default_factory=list)
     support_person_communication: SupportPersonCommDraft | None = None
+    support_person_contributions: list[SupportPersonCommDraft] = Field(default_factory=list)
     unanswered_questions: list[UnansweredQuestionItem] = Field(default_factory=list)
     customer_feedback: CustomerFeedbackDraft = Field(default_factory=CustomerFeedbackDraft)
     follow_up_actions: list[FollowUpActionItem] = Field(default_factory=list)
@@ -136,6 +137,7 @@ def extract_communication(
     *,
     customer_name: str,
     support_name: str | None,
+    user_name_map: dict[str, str] | None = None,
 ) -> list[dict]:
     """Filter persisted transcript to strictly customer-facing communication in chronological order."""
     items: list[dict] = []
@@ -148,11 +150,21 @@ def extract_communication(
         text = str(raw.get("text") or "").strip()
         if not text:
             continue
-        if speaker == "SYSTEM" or action in {"meeting_ended", "participant_joined", "internal_log"}:
+        if speaker == "SYSTEM" or action in {
+            "meeting_ended",
+            "participant_joined",
+            "support_left",
+            "ai_resumed",
+            "ai_resume_failed",
+            "internal_log",
+            "teammate_command",
+        }:
             continue
+        uid_str = str(raw.get("user_id") or "").strip()
+        explicit_name = str(raw.get("speaker_name") or "").strip()
         if speaker == "PROSPECT":
             role = "CUSTOMER"
-            name = customer_name or "Customer"
+            name = explicit_name or customer_name or "Customer"
         elif speaker == "AGENT":
             role = "AI_AGENT"
             name = "MetaMate AI"
@@ -160,17 +172,25 @@ def extract_communication(
             if text.lower().endswith("joined the call"):
                 continue
             role = "SUPPORT_PERSON"
-            name = support_name or "Support Person"
+            name = (
+                explicit_name
+                or (user_name_map.get(uid_str) if user_name_map and uid_str else None)
+                or support_name
+                or "Support Person"
+            )
         else:
             continue
         seq += 1
-        items.append({
+        entry = {
             "seq": seq,
             "speaker_name": name,
             "speaker_role": role,
             "text": text,
             "timestamp": raw.get("timestamp"),
-        })
+        }
+        if uid_str:
+            entry["speaker_user_id"] = uid_str
+        items.append(entry)
     return items
 
 
@@ -198,6 +218,79 @@ def extract_meeting_timeline(transcript: list | None) -> list[dict]:
     return timeline
 
 
+def _collect_support_participants(s, demo: DemoSession) -> tuple[list[dict], dict[str, str], str | None]:
+    """Return (support_participants, user_name_map, display_support_names)."""
+    accepted_esc = s.scalars(
+        select(Escalation)
+        .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.ACCEPTED)
+        .order_by(Escalation.joined_at.asc(), Escalation.pinged_at.asc())
+    ).all()
+    user_cache: dict[uuid.UUID, User] = {}
+    if demo.assigned_teammate_id:
+        u = s.get(User, demo.assigned_teammate_id)
+        if u:
+            user_cache[u.id] = u
+    for esc in accepted_esc:
+        for uid in (esc.teammate_id, esc.invited_by_user_id):
+            if uid and uid not in user_cache:
+                u = s.get(User, uid)
+                if u:
+                    user_cache[uid] = u
+
+    user_name_map = {str(uid): u.full_name for uid, u in user_cache.items()}
+    participants: list[dict] = []
+    ordered_names: list[str] = []
+
+    for esc in accepted_esc:
+        u = user_cache.get(esc.teammate_id) if esc.teammate_id else None
+        inviter = user_cache.get(esc.invited_by_user_id) if esc.invited_by_user_id else None
+        name = u.full_name if u else "Support Person"
+        if name not in ordered_names:
+            ordered_names.append(name)
+        joined = esc.joined_at or esc.pinged_at
+        left = esc.left_at or demo.ended_at
+        dur_str, dur_secs = _duration_parts(joined, left) if joined and left else ("—", 0)
+        participants.append({
+            "support_person_id": str(esc.teammate_id) if esc.teammate_id else "",
+            "name": name,
+            "role": (u.department or u.role.value) if u else "Support",
+            "department": u.department if u else None,
+            "designation": u.designation if u else None,
+            "expertise": u.specialty if u else None,
+            "joined_at": _iso(esc.joined_at),
+            "left_at": _iso(esc.left_at),
+            "duration": dur_str,
+            "duration_seconds": dur_secs,
+            "invitation_status": "LEFT" if esc.left_at else esc.status.value,
+            "invitation_kind": esc.invitation_kind or "AI_HANDOFF",
+            "invited_by": inviter.full_name if inviter else ("MetaMate AI" if (esc.invitation_kind or "AI_HANDOFF") == "AI_HANDOFF" else None),
+            "invitation_reason": esc.trigger_reason,
+        })
+
+    if not participants and demo.assigned_teammate_id and demo.assigned_teammate_id in user_cache:
+        u = user_cache[demo.assigned_teammate_id]
+        ordered_names.append(u.full_name)
+        participants.append({
+            "support_person_id": str(u.id),
+            "name": u.full_name,
+            "role": u.department or u.role.value,
+            "department": u.department,
+            "designation": u.designation,
+            "expertise": u.specialty,
+            "joined_at": _iso(demo.started_at),
+            "left_at": _iso(demo.ended_at),
+            "duration": _duration_parts(demo.started_at, demo.ended_at)[0],
+            "duration_seconds": _duration_parts(demo.started_at, demo.ended_at)[1],
+            "invitation_status": "LEFT" if demo.ended_at else "ACCEPTED",
+            "invitation_kind": "AI_HANDOFF",
+            "invited_by": "MetaMate AI",
+            "invitation_reason": "Human assistance",
+        })
+
+    display_names = ", ".join(ordered_names) if ordered_names else None
+    return participants, user_name_map, display_names
+
+
 def _build_meeting_context(session_id: uuid.UUID) -> dict:
     with db.session_scope() as s:
         demo = s.get(DemoSession, session_id)
@@ -207,20 +300,17 @@ def _build_meeting_context(session_id: uuid.UUID) -> dict:
             raise RuntimeError("Meeting is still active; reports are generated only after the meeting ends")
 
         product = s.get(Product, demo.product_id) if demo.product_id else None
-        teammate = s.get(User, demo.assigned_teammate_id) if demo.assigned_teammate_id else None
         accepted_esc = s.scalars(
             select(Escalation)
             .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.ACCEPTED)
             .order_by(Escalation.pinged_at.asc())
         ).all()
-        if teammate is None and accepted_esc and accepted_esc[0].teammate_id:
-            teammate = s.get(User, accepted_esc[0].teammate_id)
-
-        support_name = teammate.full_name if teammate else None
+        support_participants, user_name_map, support_name = _collect_support_participants(s, demo)
         comms = extract_communication(
             demo.transcript,
             customer_name=demo.prospect_name or "Customer",
             support_name=support_name,
+            user_name_map=user_name_map,
         )
         has_support_msg = any(c["speaker_role"] == "SUPPORT_PERSON" for c in comms)
         support_participated = bool(
@@ -256,6 +346,7 @@ def _build_meeting_context(session_id: uuid.UUID) -> dict:
             "meeting_duration": duration_str,
             "duration_seconds": duration_secs,
             "support_person_name": support_name if support_participated else None,
+            "support_persons": support_participants if support_participated else [],
             "support_participated": support_participated,
             "report_generation_date": now.isoformat(),
             "meeting_status": demo.status.value,
@@ -275,6 +366,7 @@ def _build_meeting_context(session_id: uuid.UUID) -> dict:
             "screenshots": shots,
             "support_participated": support_participated,
             "support_name": support_name,
+            "support_participants": support_participants if support_participated else [],
             "escalations": escalations_info,
         }
 
@@ -298,6 +390,7 @@ def _build_llm_prompt(context: dict, validation_error: str = "") -> str:
         "customer_role_label": "Customer",
         "support_person_participated": context["support_participated"],
         "support_person_name": context["support_name"] if context["support_participated"] else None,
+        "support_participants": context.get("support_participants") or [],
         "accepted_escalations": context["escalations"],
         "meeting_duration": overview["meeting_duration"],
     }
@@ -371,6 +464,16 @@ CRITICAL EVIDENCE RULES:
     "question_resolved": "string",
     "conversation_refs": [1]
   }},
+  "support_person_contributions": [
+    {{
+      "support_person_name": "string",
+      "reason_for_assistance": "string",
+      "explanation_provided": "string",
+      "follow_up_clarifications": "string",
+      "question_resolved": "string",
+      "conversation_refs": [1]
+    }}
+  ],
   "unanswered_questions": [
     {{"question": "string", "context": "string", "reason_unresolved": "string", "suggested_followup_action": "string", "conversation_refs": [1]}}
   ],
@@ -526,6 +629,7 @@ def _assemble_report(context: dict, draft: LLMReportDraft) -> dict:
         qas.append(item)
 
     support_comm: dict | None = None
+    support_participants_out: list[dict] = []
     if support_participated:
         if draft.support_person_communication is not None:
             support_comm = draft.support_person_communication.model_dump()
@@ -543,6 +647,44 @@ def _assemble_report(context: dict, draft: LLMReportDraft) -> dict:
                 "conversation_refs": [c["seq"] for c in support_msgs],
             }
 
+        draft_by_name = {
+            c.support_person_name.strip().lower(): c.model_dump()
+            for c in (draft.support_person_contributions or [])
+            if c.support_person_name
+        }
+        for sp in context.get("support_participants") or []:
+            sp_item = dict(sp)
+            sp_id = sp_item.get("support_person_id") or ""
+            sp_name_l = (sp_item.get("name") or "").strip().lower()
+            sp_msgs = [
+                c for c in comms
+                if c["speaker_role"] == "SUPPORT_PERSON"
+                and (
+                    (sp_id and c.get("speaker_user_id") == sp_id)
+                    or (sp_name_l and (c.get("speaker_name") or "").strip().lower() == sp_name_l)
+                )
+            ]
+            matched_draft = draft_by_name.get(sp_name_l)
+            sp_item["conversation_refs"] = (
+                _clean_seqs(matched_draft.get("conversation_refs") or [])
+                if matched_draft
+                else [c["seq"] for c in sp_msgs]
+            )
+            if not sp_item["conversation_refs"] and sp_msgs:
+                sp_item["conversation_refs"] = [c["seq"] for c in sp_msgs]
+            sp_item["message_count"] = len(sp_msgs)
+            sp_item["contribution"] = (
+                matched_draft.get("explanation_provided")
+                if matched_draft and matched_draft.get("explanation_provided")
+                else (" ".join(c["text"] for c in sp_msgs) if sp_msgs else "Joined live call")
+            )
+            sp_item["question_resolved"] = (
+                matched_draft.get("question_resolved")
+                if matched_draft and matched_draft.get("question_resolved")
+                else (support_comm.get("question_resolved") if support_comm else "Not enough information")
+            )
+            support_participants_out.append(sp_item)
+
     unanswered = []
     for u in draft.unanswered_questions:
         item = u.model_dump()
@@ -550,9 +692,12 @@ def _assemble_report(context: dict, draft: LLMReportDraft) -> dict:
         unanswered.append(item)
 
     actions = []
+    allowed_owners = {sp["name"] for sp in support_participants_out if sp.get("name")}
+    if support_name:
+        allowed_owners.add(support_name)
     for a in draft.follow_up_actions:
         item = a.model_dump()
-        if item.get("assigned_owner") and item["assigned_owner"] != support_name:
+        if item.get("assigned_owner") and item["assigned_owner"] not in allowed_owners:
             item["assigned_owner"] = None
         actions.append(item)
 
@@ -575,6 +720,7 @@ def _assemble_report(context: dict, draft: LLMReportDraft) -> dict:
         "product_features_demonstrated": feats,
         "questions_and_answers": qas,
         "support_person_communication": support_comm,
+        "support_participants": support_participants_out,
         "unanswered_questions": unanswered,
         "customer_feedback": feedback,
         "customer_feedback_submission": context.get("customer_feedback_submission") or {},
@@ -886,7 +1032,14 @@ def list_reports_for_admin(
 
         if support_person_id.strip():
             try:
-                stmt = stmt.where(DemoSession.assigned_teammate_id == uuid.UUID(support_person_id.strip()))
+                sp_uid = uuid.UUID(support_person_id.strip())
+                esc_sessions = select(Escalation.session_id).where(
+                    Escalation.teammate_id == sp_uid,
+                    Escalation.status == EscalationStatus.ACCEPTED,
+                )
+                stmt = stmt.where(
+                    (DemoSession.assigned_teammate_id == sp_uid) | (DemoSession.id.in_(esc_sessions))
+                )
             except ValueError:
                 stmt = stmt.where(User.full_name.ilike(f"%{support_person_id.strip()}%"))
 
@@ -950,6 +1103,8 @@ def list_reports_for_admin(
             rep_status = report.status.value if report else "PENDING"
             pdf_status = report.pdf_status if report else "PENDING"
             pdf_available = bool(report and report.pdf_status == "COMPLETED" and report.pdf_file_path)
+            sp_parts, sp_name_map, display_sp_names = _collect_support_participants(s, demo)
+            eff_sp_name = display_sp_names or (teammate.full_name if teammate else None)
             items.append({
                 "meeting_id": str(demo.id),
                 "room_name": demo.room_name,
@@ -963,7 +1118,8 @@ def list_reports_for_admin(
                 "duration": dur,
                 "meeting_status": demo.status.value,
                 "support_person_id": str(teammate.id) if teammate else None,
-                "support_person_name": teammate.full_name if teammate else None,
+                "support_person_name": eff_sp_name,
+                "support_participants": sp_parts,
                 "report_id": str(report.id) if report else None,
                 "report_status": rep_status,
                 "pdf_status": pdf_status,
@@ -978,7 +1134,8 @@ def list_reports_for_admin(
                     extract_communication(
                         demo.transcript,
                         customer_name=demo.prospect_name or "Customer",
-                        support_name=teammate.full_name if teammate else None,
+                        support_name=eff_sp_name,
+                        user_name_map=sp_name_map,
                     )
                 ),
             })
@@ -1007,10 +1164,13 @@ def get_report_detail(meeting_id: str | uuid.UUID) -> dict | None:
         shots = screenshots.list_screenshots(mid)
         timeline = extract_meeting_timeline(demo.transcript)
         fb_data = feedback.get_feedback_for_meeting(mid)
+        sp_parts, sp_name_map, display_sp_names = _collect_support_participants(s, demo)
+        eff_sp_name = display_sp_names or (teammate.full_name if teammate else None)
         comms = extract_communication(
             demo.transcript,
             customer_name=demo.prospect_name or "Customer",
-            support_name=teammate.full_name if teammate else None,
+            support_name=eff_sp_name,
+            user_name_map=sp_name_map,
         )
         dur, _ = _duration_parts(demo.started_at, demo.ended_at)
         out = _report_out(report, demo) if report else {
@@ -1036,7 +1196,8 @@ def get_report_detail(meeting_id: str | uuid.UUID) -> dict | None:
             "product_name": prod.name if prod else "Custom URL Demo",
             "customer_name": demo.prospect_name,
             "customer_email": demo.prospect_email,
-            "support_person_name": teammate.full_name if teammate else None,
+            "support_person_name": eff_sp_name,
+            "support_participants": sp_parts,
             "started_at": _iso(demo.started_at),
             "ended_at": _iso(demo.ended_at),
             "duration": dur,
@@ -1051,6 +1212,8 @@ def get_report_detail(meeting_id: str | uuid.UUID) -> dict | None:
             rd["demonstration_screenshots"] = shots
             rd["customer_feedback_submission"] = fb_data
             rd["meeting_timeline"] = timeline
+            if not rd.get("support_participants") and sp_parts:
+                rd["support_participants"] = sp_parts
             out["report_data"] = rd
         return out
 

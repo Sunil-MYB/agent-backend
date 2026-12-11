@@ -49,14 +49,21 @@ def _validate_rating(value: int | None, field: str) -> int | None:
 
 
 def _did_support_participate(s, demo: DemoSession) -> tuple[bool, str | None]:
-    teammate = s.get(User, demo.assigned_teammate_id) if demo.assigned_teammate_id else None
-    accepted = s.scalar(
+    accepted_rows = s.scalars(
         select(Escalation)
         .where(Escalation.session_id == demo.id, Escalation.status == EscalationStatus.ACCEPTED)
-        .limit(1)
-    )
-    if teammate is None and accepted and accepted.teammate_id:
-        teammate = s.get(User, accepted.teammate_id)
+        .order_by(Escalation.joined_at.asc(), Escalation.pinged_at.asc())
+    ).all()
+    names: list[str] = []
+    for esc in accepted_rows:
+        if esc.teammate_id:
+            u = s.get(User, esc.teammate_id)
+            if u and u.full_name not in names:
+                names.append(u.full_name)
+    if not names and demo.assigned_teammate_id:
+        teammate = s.get(User, demo.assigned_teammate_id)
+        if teammate:
+            names.append(teammate.full_name)
     has_support_msg = any(
         isinstance(item, dict)
         and str(item.get("speaker") or "").upper() in {"TEAMMATE", "SUPPORT_PERSON"}
@@ -66,10 +73,10 @@ def _did_support_participate(s, demo: DemoSession) -> tuple[bool, str | None]:
     participated = bool(
         demo.mode == SessionMode.AI_WITH_HUMAN
         or demo.assigned_teammate_id is not None
-        or accepted is not None
+        or len(accepted_rows) > 0
         or has_support_msg
     )
-    return participated, (teammate.full_name if participated and teammate else None)
+    return participated, (", ".join(names) if participated and names else None)
 
 
 def _authorize_customer_session(s, session_id: str, guest_token: str | None, *, for_update: bool = False) -> DemoSession:

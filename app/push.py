@@ -137,12 +137,21 @@ async def send_incoming_call_push(user_id: str, payload: dict) -> int:
     product = payload.get("product_name") or "MetaMate"
     customer = payload.get("customer_name") or "Customer"
     question = payload.get("question") or payload.get("reason") or "Needs support assistance"
+    inviter = payload.get("invited_by_name") or ""
+    if payload.get("invitation_kind") == "SPECIALIST_INVITE" and inviter:
+        title = f"Specialist Invite from {inviter} · {product}"
+        body = f"{customer}: {question}"[:140]
+    else:
+        title = f"Incoming MetaMate Call · {product}"
+        body = f"{customer}: {question}"[:140]
     push_body = json.dumps({
         "type": "call:incoming",
-        "title": f"Incoming MetaMate Call · {product}",
-        "body": f"{customer}: {question}"[:140],
+        "title": title,
+        "body": body,
         "invitation_id": invitation_id,
         "room_name": payload.get("room_name", ""),
+        "invitation_kind": payload.get("invitation_kind", "AI_HANDOFF"),
+        "invited_by_name": inviter,
         "url": f"/support/dashboard?incoming={invitation_id}",
         "tag": f"metamate-call-{invitation_id}",
     })

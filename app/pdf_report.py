@@ -58,6 +58,7 @@ def build_report_html(report_data: dict, *, include_images: bool = True) -> str:
     features = report_data.get("product_features_demonstrated") or []
     qas = report_data.get("questions_and_answers") or []
     support_comm = report_data.get("support_person_communication")
+    support_participants = report_data.get("support_participants") or []
     unanswered = report_data.get("unanswered_questions") or []
     feedback = report_data.get("customer_feedback") or {}
     fb_sub = report_data.get("customer_feedback_submission") or {}
@@ -201,10 +202,32 @@ def build_report_html(report_data: dict, *, include_images: bool = True) -> str:
             f"<th style=\"width:130px\">Timestamp</th></tr></thead><tbody>{tl_rows}</tbody></table>"
         )
 
-    if support_comm:
-        support_section_html = f"""
-        <section class="section avoid-break">
-          <h2>G. Support Person Communication</h2>
+    participants_html = ""
+    if support_participants:
+        sp_rows = "".join(
+            "<tr class=\"avoid-break\">"
+            f"<td><strong>{_esc(sp.get('name'))}</strong>"
+            f"{'<br/><span class=\"muted\">' + _esc(sp.get('role') or '') + (' · ' + _esc(sp.get('expertise')) if sp.get('expertise') else '') + '</span>' if (sp.get('role') or sp.get('expertise')) else ''}</td>"
+            f"<td>{_esc(sp.get('invited_by') or 'MetaMate AI')}<br/><span class=\"muted\">{_esc(sp.get('invitation_reason') or '')}</span></td>"
+            f"<td class=\"ts-col\">{_esc(str(sp.get('joined_at') or '')[:19].replace('T', ' ') or '—')}</td>"
+            f"<td class=\"ts-col\">{_esc(str(sp.get('left_at') or '')[:19].replace('T', ' ') or '—')}</td>"
+            f"<td>{_esc(sp.get('duration') or '—')}</td>"
+            f"<td>{_esc(sp.get('contribution') or 'Joined live call')} {_refs_badge(sp.get('conversation_refs'))}</td>"
+            "</tr>"
+            for sp in support_participants
+        )
+        participants_html = (
+            "<h3 style=\"margin-top:10px\">Participating Support Specialists</h3>"
+            "<table class=\"data-table\"><thead><tr>"
+            "<th>Specialist</th><th>Invited By / Reason</th><th style=\"width:110px\">Joined</th>"
+            "<th style=\"width:110px\">Left</th><th style=\"width:70px\">Duration</th><th>Contribution</th>"
+            f"</tr></thead><tbody>{sp_rows}</tbody></table>"
+        )
+
+    if support_comm or participants_html:
+        card_html = ""
+        if support_comm:
+            card_html = f"""
           <div class="card">
             <p><strong>Support Person:</strong> {_esc(support_comm.get('support_person_name') or overview.get('support_person_name') or 'Support Specialist')}</p>
             <p><strong>Customer Question / Reason for Assistance:</strong> {_esc(support_comm.get('reason_for_assistance') or 'Not discussed')}</p>
@@ -212,6 +235,12 @@ def build_report_html(report_data: dict, *, include_images: bool = True) -> str:
             <p><strong>Follow-up Clarifications:</strong> {_esc(support_comm.get('follow_up_clarifications') or 'Not discussed')}</p>
             <p><strong>Question Resolved:</strong> {_esc(support_comm.get('question_resolved') or 'Not enough information')} {_refs_badge(support_comm.get('conversation_refs'))}</p>
           </div>
+            """
+        support_section_html = f"""
+        <section class="section avoid-break">
+          <h2>G. Support Person Communication</h2>
+          {card_html}
+          {participants_html}
           {timeline_html}
         </section>
         """

@@ -59,7 +59,7 @@ def dashboard(user_id: str) -> dict:
         completed = s.scalar(
             select(func.count()).select_from(DemoSession).where(
                 DemoSession.assigned_teammate_id == user.id,
-                DemoSession.status == SessionStatus.COMPLETED,
+                DemoSession.status.in_([SessionStatus.COMPLETED, SessionStatus.ENDED]),
             )
         ) or 0
         return {
@@ -142,7 +142,7 @@ def active_incoming_call_for_user(user_id: str) -> dict | None:
         if esc is None:
             return None
         demo = s.get(DemoSession, esc.session_id)
-        if demo is None or demo.status == SessionStatus.COMPLETED:
+        if demo is None or demo.status in {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}:
             return None
         product = s.get(Product, demo.product_id)
         person = s.get(User, esc.teammate_id) if esc.teammate_id else None
@@ -186,7 +186,7 @@ def accept_invitation(user_id: str, escalation_id: str) -> dict:
         demo = s.scalar(select(DemoSession).where(DemoSession.id == esc.session_id).with_for_update())
         if demo is None:
             raise SupportError("Meeting not found", 404)
-        if demo.status == SessionStatus.COMPLETED:
+        if demo.status in {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}:
             raise SupportError("The customer has already ended this meeting", 409)
 
         exp = esc.expires_at or (esc.pinged_at + timedelta(seconds=timeout_seconds()))
@@ -329,6 +329,40 @@ def decline(user_id: str, escalation_id: str) -> dict:
     if room:
         invite_next(room)
     return payload
+
+
+def room_meeting_status(user_id: str, room_name: str) -> dict:
+    """Authoritative meeting status check for an authorized support person."""
+    init_and_seed()
+    uid = _uuid(user_id)
+    with db.session_scope() as s:
+        _support(s, user_id)
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room_name))
+        if demo is None:
+            raise SupportError("Meeting not found", 404)
+        allowed = demo.assigned_teammate_id == uid
+        if not allowed:
+            allowed = s.scalar(
+                select(Escalation.id).where(Escalation.session_id == demo.id, Escalation.teammate_id == uid)
+            ) is not None
+        if not allowed:
+            allowed = s.scalar(
+                select(ProductSupportAssignment.id).where(
+                    ProductSupportAssignment.product_id == demo.product_id,
+                    ProductSupportAssignment.support_person_id == uid,
+                    ProductSupportAssignment.status == RecordStatus.ACTIVE.value,
+                )
+            ) is not None
+        if not allowed:
+            raise SupportError("You do not have access to this meeting", 403)
+        return {
+            "sessionId": str(demo.id),
+            "roomName": demo.room_name,
+            "status": demo.status.value,
+            "endedBy": demo.ended_by,
+            "reason": demo.end_reason,
+            "endedAt": _iso(demo.ended_at),
+        }
 
 
 def meetings(user_id: str) -> list[dict]:

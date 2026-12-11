@@ -6,7 +6,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -50,6 +50,8 @@ class SessionStatus(str, enum.Enum):
     ACTIVE = "ACTIVE"
     ESCALATED = "ESCALATED"
     COMPLETED = "COMPLETED"
+    ENDED = "ENDED"
+    FAILED = "FAILED"
 
 
 class EscalationStatus(str, enum.Enum):
@@ -59,6 +61,13 @@ class EscalationStatus(str, enum.Enum):
     TIMEOUT = "TIMEOUT"
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
+
+
+class ReportStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    GENERATING = "GENERATING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
 
 
 def _uuid() -> uuid.UUID:
@@ -160,6 +169,8 @@ class DemoSession(Base):
     transcript: Mapped[list] = mapped_column(JSONB, default=list)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    end_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
 class Escalation(Base):
@@ -207,3 +218,79 @@ class SessionAnalytics(Base):
     friction_points: Mapped[list] = mapped_column(JSONB, default=list)
     action_items: Mapped[list] = mapped_column(JSONB, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MeetingReport(Base):
+    __tablename__ = "meeting_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("demo_sessions.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    status: Mapped[ReportStatus] = mapped_column(
+        Enum(ReportStatus, name="report_status"), default=ReportStatus.PENDING, index=True
+    )
+    report_data: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pdf_file_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pdf_file_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pdf_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pdf_status: Mapped[str] = mapped_column(String(24), default="PENDING", server_default="PENDING")
+    pdf_file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generation_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    model_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class MeetingScreenshot(Base):
+    __tablename__ = "meeting_screenshots"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("demo_sessions.id", ondelete="CASCADE"), index=True
+    )
+    product_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("products.id", ondelete="CASCADE")
+    )
+    storage_key: Mapped[str] = mapped_column(Text)
+    page_title: Mapped[str] = mapped_column(String(255), default="")
+    page_url: Mapped[str] = mapped_column(Text, default="")
+    feature_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    transcript_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    captured_by: Mapped[str] = mapped_column(String(32), default="AI_AGENT", server_default="AI_AGENT")
+    category: Mapped[str] = mapped_column(String(40), default="FEATURE_DEMO", server_default="FEATURE_DEMO")
+    image_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(64), default="image/jpeg", server_default="image/jpeg")
+
+
+class MeetingFeedback(Base):
+    __tablename__ = "meeting_feedback"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("demo_sessions.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(24), default="SKIPPED", server_default="SKIPPED", index=True)
+    overall_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    demo_usefulness_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_experience_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    support_experience_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    liked_about_demo: Mapped[str | None] = mapped_column(Text, nullable=True)
+    improvement_suggestions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    additional_comments: Mapped[str | None] = mapped_column(Text, nullable=True)
+    support_participated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    skipped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

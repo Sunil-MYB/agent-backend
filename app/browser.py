@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import async_playwright
 
+from . import screenshots
+
 log = logging.getLogger("metamate.browser")
 
 # Guardrail: never click anything destructive or anything that ends the session.
@@ -265,3 +267,29 @@ class DemoBrowser:
         if urlparse(target).netloc != self.origin:
             raise PermissionError("guardrail: MetaMate stays inside the product")
         await self.goto(target)
+
+    async def capture_masked_screenshot(self) -> tuple[bytes, str, str] | None:
+        """Capture viewport screenshot of existing Playwright session with sensitive inputs masked."""
+        if not getattr(self, "page", None):
+            return None
+        try:
+            await self.page.evaluate(screenshots.MASK_SENSITIVE_JS)
+        except Exception:
+            pass
+        try:
+            raw = await self.page.screenshot(type="jpeg", quality=82, full_page=False)
+            title = ""
+            try:
+                title = (await self.page.title()) or ""
+            except Exception:
+                pass
+            url = self.page.url or ""
+            return raw, title, url
+        except Exception as exc:
+            log.debug("playwright screenshot capture failed: %s", exc)
+            return None
+        finally:
+            try:
+                await self.page.evaluate(screenshots.UNMASK_SENSITIVE_JS)
+            except Exception:
+                pass

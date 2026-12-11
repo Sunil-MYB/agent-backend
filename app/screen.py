@@ -25,6 +25,7 @@ class ScreenPublisher:
         self.source = rtc.VideoSource(W, H, is_screencast=True)
         self._latest: bytes | None = None
         self._task: asyncio.Task | None = None
+        self._publication = None
 
     def push(self, jpeg: bytes) -> None:
         self._latest = jpeg
@@ -35,8 +36,22 @@ class ScreenPublisher:
             source=rtc.TrackSource.SOURCE_SCREENSHARE,
             video_encoding=rtc.VideoEncoding(max_framerate=FPS, max_bitrate=2_500_000),
         )
-        await room.local_participant.publish_track(track, opts)
-        self._task = asyncio.create_task(self._loop())
+        self._publication = await room.local_participant.publish_track(track, opts)
+        if not self._task or self._task.done():
+            self._task = asyncio.create_task(self._loop())
+
+    async def ensure_published(self, room: rtc.Room) -> None:
+        """Keep MetaMate's screenshare track active if the track was dropped before resuming."""
+        pubs = getattr(room.local_participant, "track_publications", {}) or {}
+        has_screen = any(
+            getattr(pub, "source", None) == rtc.TrackSource.SOURCE_SCREENSHARE
+            or getattr(pub, "sid", None) == getattr(self._publication, "sid", "__missing__")
+            for pub in pubs.values()
+        )
+        if not has_screen:
+            await self.publish(room)
+        elif not self._task or self._task.done():
+            self._task = asyncio.create_task(self._loop())
 
     async def _loop(self) -> None:
         frame, shown = None, None

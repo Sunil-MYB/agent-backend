@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import socketio
 from livekit import api
 
-from . import auth, push, store, support_portal
+from . import auth, push, reports, store, support_portal
 from .models import RecordStatus, UserRole
 from .naming import agent_name
 
@@ -24,10 +24,15 @@ socket_app = socketio.ASGIApp(sio, socketio_path="")
 _timeout_tasks: dict[str, asyncio.Task] = {}
 _sweeper_task: asyncio.Task | None = None
 _heartbeats: dict[str, float] = {}
+_user_sids: dict[str, set[str]] = {}
 
 
 def user_room(user_id: str) -> str:
     return f"user:{user_id}"
+
+
+def room_group(room_name: str) -> str:
+    return f"room:{room_name}"
 
 
 def issue_livekit_token(
@@ -91,6 +96,7 @@ async def connect(sid: str, environ: dict, auth_data: object = None):
     uid = str(user.id)
     await sio.save_session(sid, {"user_id": uid, "role": user.role.value, "name": user.full_name})
     await sio.enter_room(sid, user_room(uid))
+    _user_sids.setdefault(uid, set()).add(sid)
     _heartbeats[uid] = time.time()
 
     try:
@@ -100,12 +106,26 @@ async def connect(sid: str, environ: dict, auth_data: object = None):
     except Exception as exc:
         log.warning("could not sync active incoming call for %s: %s", uid, exc)
 
+    try:
+        user_meetings = await asyncio.to_thread(support_portal.meetings, uid)
+        for m in user_meetings:
+            if m.get("status") in {"ACTIVE", "ESCALATED"} and m.get("room_name"):
+                await sio.enter_room(sid, room_group(m["room_name"]))
+    except Exception as exc:
+        log.debug("could not sync active meeting rooms for %s: %s", uid, exc)
+
 
 @sio.event
 async def disconnect(sid: str):
     session = await sio.get_session(sid)
-    if session and session.get("user_id"):
-        log.debug("socket disconnected for user %s", session["user_id"])
+    uid = (session or {}).get("user_id")
+    if uid:
+        sids = _user_sids.get(uid)
+        if sids:
+            sids.discard(sid)
+            if not sids:
+                _user_sids.pop(uid, None)
+        log.debug("socket disconnected for user %s", uid)
 
 
 @sio.on("call:accept")
@@ -156,17 +176,35 @@ async def _handle_socket_decline(sid: str, data: dict | None = None):
 
 
 @sio.on("call:heartbeat")
-async def on_call_heartbeat(sid: str, _data: dict | None = None):
+async def on_call_heartbeat(sid: str, data: dict | None = None):
     session = await sio.get_session(sid)
     uid = (session or {}).get("user_id")
     if not uid:
         return {"ok": False, "error": "unauthorized"}
     _heartbeats[uid] = time.time()
     active = await asyncio.to_thread(support_portal.active_incoming_call_for_user, uid)
+
+    meeting_status = None
+    payload = data or {}
+    room_name = str(payload.get("room_name") or "").strip()
+    session_id = str(payload.get("session_id") or "").strip()
+    if not room_name and session_id:
+        st = await asyncio.to_thread(store.session_status_by_id, session_id)
+        if st:
+            room_name = st["roomName"]
+    if room_name:
+        try:
+            meeting_status = await asyncio.to_thread(support_portal.room_meeting_status, uid, room_name)
+            if meeting_status.get("status") in {"ACTIVE", "ESCALATED"}:
+                await sio.enter_room(sid, room_group(room_name))
+        except support_portal.SupportError:
+            meeting_status = None
+
     return {
         "ok": True,
         "server_time": datetime.now(timezone.utc).isoformat(),
         "active_call": active,
+        "meeting_status": meeting_status,
     }
 
 
@@ -246,6 +284,7 @@ async def accept_call(user_id: str, escalation_id: str) -> dict:
     )
     out = {
         "invitation_id": escalation_id,
+        "session_id": accepted["invitation"]["session_id"],
         "room_name": room_name,
         "token": token,
         "livekit_url": os.getenv("LIVEKIT_URL", ""),
@@ -254,6 +293,8 @@ async def accept_call(user_id: str, escalation_id: str) -> dict:
         "status": "ACCEPTED",
         "invitation": accepted["invitation"],
     }
+    for sid in list(_user_sids.get(user_id, ())):
+        await sio.enter_room(sid, room_group(room_name))
     await sio.emit("call:accepted", out, room=user_room(user_id))
     return out
 
@@ -286,6 +327,91 @@ async def cancel_room_calls(room_name: str, reason: str = "Customer ended the me
         if item["user_id"]:
             await sio.emit("call:cancelled", item, room=user_room(item["user_id"]))
     return cancelled
+
+
+async def cleanup_livekit_room(room_name: str, ended_payload: dict | None = None) -> dict:
+    """Best-effort server-side LiveKit notification and room deletion."""
+    if not room_name or not os.getenv("LIVEKIT_URL") or not os.getenv("LIVEKIT_API_KEY") or not os.getenv("LIVEKIT_API_SECRET"):
+        return {"deleted": False, "skipped": True}
+    try:
+        async with api.LiveKitAPI() as lk:
+            if ended_payload:
+                try:
+                    raw = json.dumps({"type": "meeting_ended", **ended_payload}).encode("utf-8")
+                    await lk.room.send_data(
+                        api.SendDataRequest(
+                            room=room_name,
+                            data=raw,
+                            kind=api.DataPacket.Kind.RELIABLE,
+                            topic="metamate",
+                        )
+                    )
+                except Exception as exc:
+                    log.debug("could not broadcast meeting_ended data packet to %s: %s", room_name, exc)
+            try:
+                await lk.room.delete_room(api.DeleteRoomRequest(room=room_name))
+                return {"deleted": True}
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "not_found" in msg or "not found" in msg or "404" in msg:
+                    return {"deleted": False, "not_found": True}
+                log.warning("LiveKit delete_room failed for %s: %s", room_name, exc)
+                return {"deleted": False, "error": str(exc)}
+    except Exception as exc:
+        log.warning("LiveKit client setup failed during cleanup of %s: %s", room_name, exc)
+        return {"deleted": False, "error": str(exc)}
+
+
+async def terminate_meeting(
+    *,
+    session_id: str | None = None,
+    room_name: str | None = None,
+    ended_by: str = "CUSTOMER",
+    reason: str = "CUSTOMER_ENDED",
+    guest_token: str | None = None,
+    require_guest_token: bool = False,
+) -> dict | None:
+    """Authoritatively end a meeting, emit Socket.IO termination events, and clean up LiveKit."""
+    result = await asyncio.to_thread(
+        store.end_demo_session,
+        session_id=session_id,
+        room_name=room_name,
+        ended_by=ended_by,
+        reason=reason,
+        guest_token=guest_token,
+        require_guest_token=require_guest_token,
+    )
+    if result is None:
+        return None
+
+    for item in result.get("cancelled") or []:
+        _cancel_timer(item["invitation_id"])
+        if item.get("user_id"):
+            await sio.emit("call:cancelled", item, room=user_room(item["user_id"]))
+
+    event_payload = {
+        "sessionId": result["session_id"],
+        "roomName": result["room_name"],
+        "status": result["status"],
+        "endedBy": result["ended_by"],
+        "reason": result["reason"],
+        "endedAt": result["ended_at"],
+    }
+
+    notified_users: set[str] = set()
+    assigned_uid = result.get("assigned_teammate_id")
+    if assigned_uid:
+        notified_users.add(assigned_uid)
+        await sio.emit("meeting:ended", event_payload, room=user_room(assigned_uid))
+
+    await sio.emit("meeting:ended", event_payload, room=room_group(result["room_name"]))
+
+    lk_cleanup = await cleanup_livekit_room(result["room_name"], event_payload)
+    try:
+        reports.schedule_meeting_report(result["session_id"])
+    except Exception as exc:
+        log.warning("could not schedule meeting report for %s: %s", result["session_id"], exc)
+    return {**result, "livekit": lk_cleanup}
 
 
 async def notify_participant_event(

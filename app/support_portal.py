@@ -726,12 +726,13 @@ def _select_candidates(s, demo: DemoSession, topic: str, reason: str) -> tuple[s
         people.sort(key=lambda u: (-_candidate_score(u, topic, reason), order_map.get(u.id, 9999)))
         return "assigned", people
 
-    # Fallback: include BOTH SUPPORT_PERSON and TEAMMATE; topic keywords prioritize without excluding.
+    # Fallback: any available SUPPORT_PERSON. Teammates are never handed a call; when no support
+    # person is free the caller reports that nobody is available.
     fallback_people = list(
         s.scalars(
             select(User)
             .where(
-                User.role.in_([UserRole.SUPPORT_PERSON, UserRole.TEAMMATE]),
+                User.role == UserRole.SUPPORT_PERSON,
                 User.account_status == RecordStatus.ACTIVE.value,
                 User.availability_status == Availability.AVAILABLE,
             )
@@ -742,7 +743,6 @@ def _select_candidates(s, demo: DemoSession, topic: str, reason: str) -> tuple[s
     fallback_people.sort(
         key=lambda u: (
             -_candidate_score(u, topic, reason),
-            0 if u.role == UserRole.SUPPORT_PERSON else 1,
             u.full_name.lower(),
         )
     )

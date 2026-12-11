@@ -43,13 +43,13 @@ def _file_team() -> list[Member]:
 
 
 def load_team() -> list[Member]:
-    """Prefer AVAILABLE teammates in Postgres. Fall back to team.json only if the database is off."""
+    """AVAILABLE teammates from Postgres. team.json is used only when no database is configured."""
     try:
         from .store import team_members
         members = team_members()
     except Exception:
         log.exception("database team lookup failed")
-        members = None
+        return []
     if members is None:
         return _file_team()
     return [Member(**row) for row in members]

@@ -51,8 +51,8 @@ copy .env.example .env        # fill in the keys
 python -m app.agent download-files
 python -m app.google_auth     # one time, only if using Google Calendar
 ```
-Edit `team.json` with your team's real names, roles and emails (their calendars must share free/busy with the
-connected Google account).
+Add teammates and support persons from the admin portal; they are read from PostgreSQL. `team.json` holds sample
+teammates used only when no database is configured, or seeded into the database when `SEED_TEAM_FROM_FILE=true`.
 
 ### Run (two terminals, venv activated in both)
 ```
@@ -78,13 +78,13 @@ The demo handoff teammates stay on the existing `TEAMMATE` role. Prospects are s
 ### Support workspace
 Support persons sign in at http://localhost:3000/support/login. The workspace shows assigned products, availability (Available, Busy, Away, Offline), live handoff requests, and the saved transcript for meetings they joined. `HANDOFF_TIMEOUT_SECONDS` (default 60) is how long a request stays open before the next assigned person can be invited. The page refreshes while it is open. There is no Web Push when the browser is closed.
 
-When a product has active support assignments, a live handoff goes to an Available support person on that product who is not already in a session. If assignments exist and nobody is free, the agent continues the demo instead of calling a specialist. Products with no support assignments still use the six database specialists.
+When a product has active support assignments, a live handoff goes to an Available support person on that product who is not already in a session. If assignments exist and nobody is free, the agent continues the demo instead of calling a specialist. Products with no support assignments go to any Available support person; teammates are never called, and if no support person is free the agent says nobody is available.
 
 Set `TEAM_ALWAYS_AVAILABLE=true` in `.env` to test the "join live" path outside working hours.
 
 ## How the human handoff works
 1. Prospect asks something that needs judgement (or clicks "Talk to a person").
-2. MetaMate calls `bring_in_human(topic, reason)`. A product with support assignments uses an available assigned support person. Otherwise the owner is picked by topic from the six specialists stored in PostgreSQL (`team.json` is only a fallback when the database is off).
+2. MetaMate calls `bring_in_human(topic, reason)`. A product with support assignments uses an available assigned support person. Otherwise the owner is picked by topic from the Available support persons in PostgreSQL; teammates are not called (`team.json` is only a fallback when the database is off).
 3. Free/busy check for the next 30 minutes:
    - free → Slack alert with a Join button → teammate joins the same call → MetaMate briefs them and goes on standby.
    - busy → Calendar event at the owner's next free slot, invites to owner + prospect, Slack alert.

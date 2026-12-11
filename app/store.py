@@ -17,7 +17,9 @@ from .auth import hash_password
 from .models import (
     Availability,
     Base,
+    BookingStatus,
     CrawlStatus,
+    DemoBooking,
     DemoSession,
     Escalation,
     EscalationStatus,
@@ -653,6 +655,12 @@ def complete_session(room: str) -> None:
             elif esc.status == EscalationStatus.ACCEPTED and esc.left_at is None:
                 esc.left_at = demo.ended_at or now
         _write_analytics_if_missing(s, demo)
+        linked_booking = s.scalar(
+            select(DemoBooking).where(DemoBooking.demo_session_id == demo.id).with_for_update()
+        )
+        if linked_booking and linked_booking.status == BookingStatus.IN_PROGRESS:
+            linked_booking.status = BookingStatus.COMPLETED
+            linked_booking.completed_at = demo.ended_at or now
         session_id_str = str(demo.id)
     if session_id_str:
         try:
@@ -789,6 +797,12 @@ def end_demo_session(
                 active_teammate_ids.append(primary_s)
 
         _write_analytics_if_missing(s, demo)
+        linked_booking = s.scalar(
+            select(DemoBooking).where(DemoBooking.demo_session_id == demo.id).with_for_update()
+        )
+        if linked_booking and linked_booking.status == BookingStatus.IN_PROGRESS:
+            linked_booking.status = BookingStatus.COMPLETED
+            linked_booking.completed_at = now
         s.flush()
         return {
             "already_ended": False,

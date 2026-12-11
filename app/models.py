@@ -61,6 +61,7 @@ class EscalationStatus(str, enum.Enum):
     TIMEOUT = "TIMEOUT"
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
 
 
 class ReportStatus(str, enum.Enum):
@@ -130,7 +131,7 @@ class ProductSupportAssignment(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
-    product_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), index=True)
+    product_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), nullable=True, index=True)
     support_person_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
     assigned_by: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
     assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -154,7 +155,7 @@ class DemoSession(Base):
     __tablename__ = "demo_sessions"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
-    product_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), index=True)
+    product_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("products.id"), nullable=True, index=True)
     room_name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     prospect_name: Mapped[str] = mapped_column(String(255))
     prospect_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -188,6 +189,7 @@ class Escalation(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PushSubscription(Base):
@@ -255,8 +257,8 @@ class MeetingScreenshot(Base):
     session_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("demo_sessions.id", ondelete="CASCADE"), index=True
     )
-    product_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("products.id", ondelete="CASCADE")
+    product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("products.id", ondelete="CASCADE"), nullable=True
     )
     storage_key: Mapped[str] = mapped_column(Text)
     page_title: Mapped[str] = mapped_column(String(255), default="")

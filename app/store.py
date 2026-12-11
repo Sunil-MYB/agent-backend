@@ -8,6 +8,7 @@ import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from sqlalchemy import func, select
 
@@ -99,6 +100,30 @@ def _seed(s) -> None:
                 "default_role": "sales",
             },
         ))
+
+
+def normalize_product_url(raw_url: str) -> str:
+    """Canonical URL normalization preserving scheme, host, custom port, path, and query params."""
+    raw = (raw_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        netloc = host
+    else:
+        netloc = f"{host}:{port}"
+    path = (parsed.path or "").rstrip("/")
+    pairs = sorted(parse_qsl(parsed.query, keep_blank_values=True))
+    query = f"?{urlencode(pairs)}" if pairs else ""
+    return f"{scheme}://{netloc}{path}{query}"
 
 
 def _slug(value: str) -> str:
@@ -311,28 +336,48 @@ def open_demo_session(
     slug: str,
     guest_token: str,
     product_id: str = "",
+    product_url: str = "",
 ) -> dict | None:
-    """Insert a demo_sessions row. Returns None when the database is off."""
+    """Insert a demo_sessions row. Returns None when the database is off or explicit product_id/slug is missing."""
     if not db.enabled():
         return None
     init_and_seed()
     with db.session_scope() as s:
         product = None
-        if product_id:
+        pid_clean = (product_id or "").strip()
+        slug_clean = (slug or "").strip()
+        url_clean = normalize_product_url(product_url)
+
+        if pid_clean:
             try:
                 product = s.scalar(
-                    select(Product).where(Product.id == uuid.UUID(product_id), Product.status == "ACTIVE")
+                    select(Product).where(Product.id == uuid.UUID(pid_clean), Product.status == "ACTIVE")
                 )
             except ValueError:
                 product = None
-        if product is None and slug:
-            product = s.scalar(select(Product).where(Product.slug == _slug(slug), Product.status == "ACTIVE"))
-        if product is None and not product_id:
+            if product is None:
+                return None
+        elif slug_clean:
+            product = s.scalar(select(Product).where(Product.slug == _slug(slug_clean), Product.status == "ACTIVE"))
+            if product is None:
+                return None
+        elif url_clean:
+            active_products = s.scalars(select(Product).where(Product.status == "ACTIVE")).all()
+            matches = [p for p in active_products if normalize_product_url(p.target_url) == url_clean]
+            if len(matches) > 1:
+                raise ValueError("Multiple active products matched this URL. Please pick one from Explore Products.")
+            if len(matches) == 1:
+                product = matches[0]
+            else:
+                if os.getenv("ALLOW_UNREGISTERED_PRODUCT_URLS", "true").lower() != "true":
+                    raise ValueError("Selected product URL is not registered. Please choose a product from Explore Products.")
+                product = None
+        else:
+            # Generic default demo only when neither product_id, slug, nor product_url was supplied.
             product = s.scalar(select(Product).where(Product.status == "ACTIVE").order_by(Product.created_at))
-        if product is None:
-            return None
+
         row = DemoSession(
-            product_id=product.id,
+            product_id=product.id if product else None,
             room_name=room,
             prospect_name=name or "Guest",
             prospect_email=email or None,
@@ -345,8 +390,9 @@ def open_demo_session(
         s.flush()
         return {
             "session_id": str(row.id),
-            "product_slug": product.slug,
-            "product_name": product.name,
+            "product_id": str(product.id) if product else None,
+            "product_slug": product.slug if product else "",
+            "product_name": product.name if product else "",
             "guest_token": guest_token,
         }
 
@@ -368,10 +414,10 @@ def product_login_for_room(room: str) -> tuple[str, str | None, str | None, str]
     init_and_seed()
     with db.session_scope() as s:
         row = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
-        if row is None:
+        if row is None or row.product_id is None:
             return None
         product = s.get(Product, row.product_id)
-        if product is None:
+        if product is None or product.status != "ACTIVE":
             return None
         creds = product.demo_credentials or {}
         return product.target_url, creds.get("username") or None, creds.get("password") or None, product.name
@@ -404,27 +450,31 @@ def append_transcript(room: str, speaker: str, text: str, action: str = "") -> N
 
 
 def team_members() -> list[dict] | None:
-    """AVAILABLE teammates, or None when the database is not configured."""
+    """AVAILABLE support members (SUPPORT_PERSON and TEAMMATE), or None when the database is not configured."""
     if not db.enabled():
         return None
     init_and_seed()
     with db.session_scope() as s:
         rows = s.scalars(
-            select(User).where(User.role == UserRole.TEAMMATE, User.availability_status == Availability.AVAILABLE)
+            select(User).where(
+                User.role.in_([UserRole.SUPPORT_PERSON, UserRole.TEAMMATE]),
+                User.account_status == "ACTIVE",
+                User.availability_status == Availability.AVAILABLE,
+            )
         ).all()
         return [_member_out(row) for row in rows]
 
 
 def _member_out(row: User) -> dict:
-    """First specialty value is the job title. The rest are the only words that can select this person."""
-    parts = [part.strip() for part in (row.specialty or "").split(",") if part.strip()]
-    title = parts[0] if parts else "Teammate"
-    keywords = parts[1:] if len(parts) > 1 else []
+    """First specialty value is the job title. The rest are prioritization keywords."""
+    parts = [part.strip() for part in (row.specialty or row.department or "").split(",") if part.strip()]
+    title = parts[0] if parts else (row.department or "Support")
+    keywords = parts[1:] if len(parts) > 1 else ([] if row.specialty else [])
     return {
         "id": title.lower(),
         "user_id": str(row.id),
         "name": row.full_name,
-        "role": title,
+        "role": row.department or title,
         "email": row.email,
         "topics": [part.lower() for part in keywords],
         "ignore_hours": True,
@@ -443,8 +493,8 @@ def record_escalation(
     timeout = timeout_seconds if timeout_seconds is not None else max(1, int(os.getenv("HANDOFF_TIMEOUT_SECONDS", "60")))
     now = datetime.now(timezone.utc)
     with db.session_scope() as s:
-        row = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
-        if row is None:
+        row = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
+        if row is None or row.status in {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}:
             return None
         row.status = SessionStatus.ESCALATED
         esc = Escalation(
@@ -558,13 +608,26 @@ def complete_session(room: str) -> None:
     if not db.enabled():
         return
     session_id_str: str | None = None
+    now = datetime.now(timezone.utc)
     with db.session_scope() as s:
-        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room))
+        demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
         if demo is None:
             return
         if demo.status not in {SessionStatus.COMPLETED, SessionStatus.ENDED, SessionStatus.FAILED}:
             demo.status = SessionStatus.COMPLETED
-            demo.ended_at = datetime.now(timezone.utc)
+            demo.ended_at = now
+        active_escs = s.scalars(
+            select(Escalation).where(
+                Escalation.session_id == demo.id,
+                Escalation.status.in_([EscalationStatus.PINGED, EscalationStatus.ACCEPTED]),
+            ).with_for_update()
+        ).all()
+        for esc in active_escs:
+            if esc.status == EscalationStatus.PINGED:
+                esc.status = EscalationStatus.CANCELLED
+                esc.responded_at = now
+            elif esc.status == EscalationStatus.ACCEPTED and esc.left_at is None:
+                esc.left_at = demo.ended_at or now
         _write_analytics_if_missing(s, demo)
         session_id_str = str(demo.id)
     if session_id_str:
@@ -663,7 +726,7 @@ def end_demo_session(
             "action": "meeting_ended",
             "timestamp": now.isoformat(),
         })
-        demo.transcript = items[-200:]
+        demo.transcript = items[-1000:]
 
         pending = s.scalars(
             select(Escalation)
@@ -681,6 +744,16 @@ def end_demo_session(
                 "reason": _end_note(ended_by, reason),
                 "status": "CANCELLED",
             })
+
+        joined_active = s.scalars(
+            select(Escalation).where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+            ).with_for_update()
+        ).all()
+        for esc in joined_active:
+            esc.left_at = now
 
         _write_analytics_if_missing(s, demo)
         s.flush()
@@ -729,26 +802,51 @@ def _status_payload(demo: DemoSession) -> dict:
     }
 
 
-def mark_teammate_left(room: str, name: str = "") -> bool:
-    """Return True if the meeting is still active and AI takeover should proceed; False if ended."""
+def mark_teammate_left(room: str, name: str = "", user_id: str = "") -> bool:
+    """Release active reservation on leave while keeping historical assigned_teammate_id for reports."""
     if not db.enabled():
         return True
+    now = datetime.now(timezone.utc)
+    uid: uuid.UUID | None = None
+    if user_id:
+        try:
+            uid = uuid.UUID(user_id)
+        except ValueError:
+            uid = None
     with db.session_scope() as s:
         demo = s.scalar(select(DemoSession).where(DemoSession.room_name == room).with_for_update())
         if demo is None:
             return False
+        esc_stmt = select(Escalation).where(
+            Escalation.session_id == demo.id,
+            Escalation.status == EscalationStatus.ACCEPTED,
+            Escalation.left_at.is_(None),
+        )
+        if uid is not None:
+            esc_stmt = esc_stmt.where(Escalation.teammate_id == uid)
+        for esc in s.scalars(esc_stmt.with_for_update()).all():
+            esc.left_at = now
+
         if demo.status in {SessionStatus.ENDED, SessionStatus.COMPLETED, SessionStatus.FAILED}:
             return False
-        demo.mode = SessionMode.AI_ONLY
-        if demo.status == SessionStatus.ESCALATED:
-            demo.status = SessionStatus.ACTIVE
+        remaining_active = s.scalar(
+            select(Escalation.id).where(
+                Escalation.session_id == demo.id,
+                Escalation.status == EscalationStatus.ACCEPTED,
+                Escalation.left_at.is_(None),
+            )
+        )
+        if remaining_active is None:
+            demo.mode = SessionMode.AI_ONLY
+            if demo.status == SessionStatus.ESCALATED:
+                demo.status = SessionStatus.ACTIVE
         items = list(demo.transcript or [])
         label = (name or "Support specialist").strip()
         items.append({
             "speaker": "SYSTEM",
             "text": f"{label} left the call",
             "action": "support_left",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now.isoformat(),
         })
         demo.transcript = items[-1000:]
         return True
@@ -790,7 +888,7 @@ def _summary(name: str, transcript: list, human: bool) -> str:
 
 
 def _session_out(s, row: DemoSession) -> dict:
-    product = s.get(Product, row.product_id)
+    product = s.get(Product, row.product_id) if row.product_id else None
     teammate = s.get(User, row.assigned_teammate_id) if row.assigned_teammate_id else None
     return {
         "id": str(row.id),
@@ -818,4 +916,6 @@ def _escalation_out(esc: Escalation, demo: DemoSession | None) -> dict:
         "pinged_at": esc.pinged_at.isoformat() if esc.pinged_at else None,
         "expires_at": esc.expires_at.isoformat() if esc.expires_at else None,
         "joined_at": esc.joined_at.isoformat() if esc.joined_at else None,
+        "left_at": esc.left_at.isoformat() if esc.left_at else None,
+        "meeting_status": demo.status.value if demo else None,
     }

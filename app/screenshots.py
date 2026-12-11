@@ -240,7 +240,7 @@ def screenshot_out(row: MeetingScreenshot) -> dict:
     return {
         "id": str(row.id),
         "session_id": str(row.session_id),
-        "product_id": str(row.product_id),
+        "product_id": str(row.product_id) if row.product_id else "",
         "page_title": row.page_title,
         "page_url": row.page_url,
         "feature_name": row.feature_name,

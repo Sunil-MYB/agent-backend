@@ -115,7 +115,7 @@ def start_demo(body: StartDemo):
     else:
         url = body.product_url.strip()
         if url:
-            if not url.startswith(("http://", "https://")):
+            if not url.lower().startswith(("http://", "https://")):
                 url = "https://" + url
             if not is_public_http_url(url):
                 raise HTTPException(400, "Please enter a public website address (http or https).")
@@ -135,15 +135,28 @@ def start_demo(body: StartDemo):
     saved = None
     try:
         saved = store.open_demo_session(
-            room, body.name, body.email, body.product_slug, guest_token, product_id=pid
+            room,
+            body.name,
+            body.email,
+            body.product_slug,
+            guest_token,
+            product_id=pid,
+            product_url=url,
         )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     except Exception:
         saved = None
     if pid and saved is None:
-        raise HTTPException(500, "Could not create demo session for selected product.")
+        raise HTTPException(404, "Selected product was not found or is inactive.")
     if saved:
-        meta["product_slug"] = saved["product_slug"]
+        if saved.get("product_slug"):
+            meta["product_slug"] = saved["product_slug"]
+        if saved.get("product_id"):
+            meta["product_id"] = saved["product_id"]
         product_name = saved.get("product_name") or product_name
+        if product_name and not meta.get("product_name"):
+            meta["product_name"] = product_name
     token = _token(room, f"prospect-{secrets.token_hex(3)}", body.name or "Guest", meta)
     return {
         "session_id": saved["session_id"] if saved else None,

@@ -125,7 +125,7 @@ def get_feedback_context(session_id: str, guest_token: str | None) -> dict:
         raise FeedbackError("Database is not configured", 503)
     with db.session_scope() as s:
         demo = _authorize_customer_session(s, session_id, guest_token)
-        product = s.get(Product, demo.product_id)
+        product = s.get(Product, demo.product_id) if demo.product_id else None
         support_participated, support_name = _did_support_participate(s, demo)
         existing = s.scalar(select(MeetingFeedback).where(MeetingFeedback.meeting_id == demo.id))
         return {
